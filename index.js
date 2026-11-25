@@ -8,6 +8,8 @@ import { loadConfig, saveConfig, patchConfig } from './lib/config.mjs'
 import { readLexicon, saveLexicon, scoreText, decideText } from './lib/lexicon-store.mjs'
 import { loadHostDeps } from './lib/hostdeps.mjs'
 import { detectHosts, readGuards, describeGuards } from './lib/hosts.mjs'
+import { cacheDirOf, appendDecision, usage as cacheUsage, sweep as cacheSweep, readSweepState, readDecisions } from './lib/cache.mjs'
+import { claim as claimSlot, listClaims, releaseClaim } from './lib/claims.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -84,6 +86,47 @@ export default {
     let cfg = loadConfig(paths.config).config
     bootMark('apply:cfg')
 
+    // ---- 本地缓存 / 判定日志（0.1.6 新增）----------------------------------
+    // 目录与保留时长都在设置页可改；自动清理只在插件启动时跑一次，以启动时刻为基准。
+    const storageOf = () => ({ dir: cacheDirOf(paths, cfg), retentionDays: cfg.storage.retentionDays })
+    let lastSweep = null
+    function runSweep(reason) {
+      const s = storageOf()
+      try {
+        lastSweep = cacheSweep(s.dir, { retentionDays: s.retentionDays, reason })
+        bootMark('storage:sweep ' + reason + ' dir=' + s.dir + ' removed=' + lastSweep.removedCount)
+      } catch (e) {
+        bootMark('storage:sweep-fail ' + reason + ' :: ' + ((e && e.message) || e))
+      }
+      return lastSweep
+    }
+    function storageStatus() {
+      const s = storageOf()
+      const u = cacheUsage(s.dir)
+      return {
+        dir: s.dir,
+        retentionDays: s.retentionDays,
+        usage: u,
+        lastSweep: lastSweep || readSweepState(s.dir),
+        recent: readDecisions(s.dir, 8),
+      }
+    }
+    function logDecision(kind, text, out) {
+      try {
+        const s = storageOf()
+        appendDecision(s.dir, {
+          kind,
+          text: String(text == null ? '' : text).slice(0, 200),
+          side: out?.side || '',
+          mode: out?.mode || '',
+          allow: out?.allow !== false,
+          reason: out?.reason || '',
+          score: out?.score ?? out?.scores?.whale ?? null,
+        })
+      } catch {}
+    }
+    runSweep('startup')
+
     /** 与养鱼同一套信任判定：回环直接信；否则问 connection；拿不到就拒。 */
     function trusted(req) {
       const host = String(req.headers?.host ?? '').toLowerCase()
@@ -128,7 +171,7 @@ export default {
       if (req.method !== 'GET') { json(res, 405, { ok: false }); return }
       const snap = rec.status()
       // 0.1.6：状态里直接带上"宿主是哪一版、接没接入桥的契约、有没有安全闸拦着"。
-      json(res, 200, { ...snap, version: VERSION, hosts: detectHosts(paths.dshHome), guards: snap.guards || readGuards(paths) })
+      json(res, 200, { ...snap, version: VERSION, hosts: detectHosts(paths.dshHome), guards: snap.guards || readGuards(paths), storage: storageStatus() })
     })
 
     /** 只读：宿主插件探测（哪一版、源码里有没有桥的契约字符串）。?force=1 跳过 60 秒缓存。 */
@@ -170,7 +213,9 @@ export default {
     route('/dsh-bili-bridge/api/route', async (req, res) => {
       if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
       const body = JSON.parse((await readBody(req)) || '{}')
-      json(res, 200, decideText(body.text, cfg))
+      const decision = decideText(body.text, cfg)
+      logDecision('route', body.text, decision)
+      json(res, 200, decision)
     })
 
     // 判定词库：<DSH_HOME>/gate-lexicon.json。0.1.6 实测：养鱼 0.4.6 / 大肥鱼 2.8.0 的源码里
@@ -196,7 +241,54 @@ export default {
       const body = JSON.parse((await readBody(req)) || '{}')
       const score = scoreText(body.text, body.side, body.lexicon)
       const decision = decideText(body.text, cfg, { lexicon: body.lexicon })
+      logDecision('lexicon-test', body.text, decision)
       json(res, 200, { ok: true, ...score, decision, gates: decision.gates, allow: decision.allow, side: decision.side, mode: decision.mode, reason: decision.reason })
+    })
+
+    // 本地缓存 / 判定日志：GET 看目录、用量、保留天数、上次清理；POST 改目录或保留时长。
+    route('/dsh-bili-bridge/api/storage', async (req, res) => {
+      if (req.method === 'GET') { json(res, 200, { ok: true, ...storageStatus() }); return }
+      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+      const body = JSON.parse((await readBody(req)) || '{}')
+      const patch = {}
+      if (body.dir !== undefined) {
+        if (typeof body.dir !== 'string') { json(res, 400, { ok: false, error: 'dir 必须是字符串' }); return }
+        if (body.dir.trim() && body.dir.trim().length < 3) { json(res, 400, { ok: false, error: '目录太短，换一个' }); return }
+        patch.dir = body.dir.trim()
+      }
+      if (body.retentionDays !== undefined) {
+        const n = Number(body.retentionDays)
+        if (!Number.isFinite(n) || n < 0 || n > 3650) { json(res, 400, { ok: false, error: '保留天数要在 0–3650 之间（0 = 不按时长删）' }); return }
+        patch.retentionDays = Math.round(n)
+      }
+      try {
+        cfg = saveConfig(paths.config, patchConfig(cfg, { storage: patch }))
+        const rep = runSweep('config')
+        json(res, 200, { ok: true, config: cfg, ...storageStatus(), swept: rep })
+      } catch (e) {
+        json(res, 400, { ok: false, error: '配置没写进去：' + String((e && e.message) || e) })
+      }
+    })
+
+    route('/dsh-bili-bridge/api/storage/sweep', async (req, res) => {
+      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+      const rep = runSweep('manual')
+      json(res, 200, { ok: true, swept: rep, ...storageStatus() })
+    })
+
+    // 桥内抢单：同一件事只让一边接手。没有 key 就列出当前未过期的抢单。
+    route('/dsh-bili-bridge/api/claims', async (req, res) => {
+      if (req.method === 'GET') {
+        const s = storageOf()
+        json(res, 200, { ok: true, file: s.dir, claims: listClaims(s.dir) })
+        return
+      }
+      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+      const body = JSON.parse((await readBody(req)) || '{}')
+      const s = storageOf()
+      if (body.release === true) { json(res, 200, { ok: true, ...releaseClaim(s.dir, { key: body.key, side: body.side }) }); return }
+      const out = claimSlot(s.dir, { key: body.key, side: body.side, ttlMs: body.ttlMs })
+      json(res, 200, out)
     })
 
     bootMark('apply:routes ' + disposers.length)
@@ -271,7 +363,11 @@ export default {
       name: 'bili_bridge_route',
       description: '只读预判：拿一段文本，按当前分流规则判断该交给养鱼、大肥鱼，还是正常回复；同时报告对应插件闸门是否放行。不改任何文件。',
       parameters: { text: { type: 'string', description: '要判断的原文' } },
-      async execute(args) { return decideText(args?.text, cfg) },
+      async execute(args) {
+        const out = decideText(args?.text, cfg)
+        logDecision('tool-route', args?.text, out)
+        return out
+      },
     })
 
     tool({
@@ -282,6 +378,44 @@ export default {
         const hosts = detectHosts(paths.dshHome, { force: true })
         const guards = readGuards(paths)
         return { ok: true, version: VERSION, ...hosts, guards, summary: describeGuards(guards) }
+      },
+    })
+
+    tool({
+      name: 'bili_bridge_storage',
+      description: '本地缓存与判定日志：看目录、占用、保留天数、上次清理；也能改目录 / 保留天数（0 = 不按时长删）或立刻清理一次。自动清理只在插件启动时跑，以启动时刻为基准；只会删本插件自己写的 decisions-*.jsonl。',
+      parameters: {
+        dir: { type: 'string', description: '可选：日志目录（绝对路径；相对路径按桥数据目录解析；空字符串 = 回到默认 <数据目录>/cache）' },
+        retentionDays: { type: 'number', description: '可选：保留天数，1 天 / 7 天 / 自定义（0–3650，0 = 不按时长删）' },
+        sweep: { type: 'boolean', description: '可选：传 true 立刻清理一次' },
+      },
+      async execute(args) {
+        const patch = {}
+        if (typeof args?.dir === 'string') patch.dir = args.dir.trim()
+        if (args?.retentionDays !== undefined) patch.retentionDays = Number(args.retentionDays)
+        if (Object.keys(patch).length) {
+          cfg = saveConfig(paths.config, patchConfig(cfg, { storage: patch }))
+          runSweep('config')
+        }
+        if (args?.sweep === true) runSweep('manual')
+        return { ok: true, config: cfg.storage, ...storageStatus() }
+      },
+    })
+
+    tool({
+      name: 'bili_bridge_claim',
+      description: '桥内抢单：给一件事（评论 rpid / 私信 id / 一段文本）占位，同一时刻只让一边接手，另一边会拿到 claimed:false 与持有人。默认 10 分钟过期；不给 key 就列出当前未过期的抢单。只写本地缓存文件，不碰账号。',
+      parameters: {
+        key: { type: 'string', description: '可选：要占位的键（rpid、私信 id 或整段文本都可以）' },
+        side: { type: 'string', description: '可选：whale（养鱼）或 dafeiyu（大肥鱼）' },
+        ttlMs: { type: 'number', description: '可选：占位时长（毫秒），默认 10 分钟' },
+        release: { type: 'boolean', description: '可选：传 true 释放自己占的位' },
+      },
+      async execute(args) {
+        const s = storageOf()
+        if (args?.release === true) return { ok: true, ...releaseClaim(s.dir, { key: args?.key, side: args?.side }) }
+        if (!args?.key) return { ok: true, claims: listClaims(s.dir) }
+        return claimSlot(s.dir, { key: args.key, side: args.side, ttlMs: args.ttlMs })
       },
     })
 

@@ -12,10 +12,11 @@
 |---|---|
 | 一边重新扫码，另一边就失效，看上去像「账号被顶替」 | 账号对齐：同 uid 以较新的那份为准原子覆盖，覆盖前备份；不同 uid 一个字节都不写，只报冲突等你定夺 |
 | 什么消息都往会话里灌，回了一堆废话 | 判定词库：先给这句话打分定归属（偏养鱼还是偏大肥鱼），分数只决定「谁更像」，不决定拦不拦 |
-| 同一条消息两边都想回 | 互斥抢单：按 rpid / 归一文本抢，谁先抢到谁回，另一方整条跳过 |
+| 同一条消息两边都想回 | 桥内抢单：按 rpid / 归一文本占位，谁先抢到谁做，另一方拿到持有人就跳过（宿主是否来抢，见「0.1.6 与最新宿主」） |
+| 想查「刚才那句话为什么这么分」 | 本地判定日志：每次判定写一行，保留 1 天 / 7 天 / 自定义，启动时自动清理 |
 | 某一侧这会儿该安静 | 插件闸门：总开关 + 两侧各两个开关（行为处理 / 正常回复），关了就真的不动 |
 
-四者串起来才是完整的一道闸：**词库判归属 → 闸门判放行 → 抢单判归属到谁**。任何一处都没有「硬拦陌生人」的逻辑，评论区照常回，不按词库把人挡在外面。
+串起来才是完整的一道闸：**词库判归属 → 闸门判放行 → 抢单判谁来做**。前两步只在桥自己的判定里生效（最新版宿主没有接线，见下一节）；抢单是桥提供的一个本地接口，宿主哪天接上就能用。任何一处都没有「硬拦陌生人」的逻辑，评论区照常回，不按词库把人挡在外面。
 
 ## 0.1.6 与最新宿主（实测，不虚构联动）
 
@@ -61,7 +62,7 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 |---|---|---|---|
 | 1 | 两边各扫各的码，登录态互相顶替 | 账号对齐 | `account.json` |
 | 2 | 什么消息都往会话里灌，回一堆废话 | 判定词库打分（回复判定） | `gate-lexicon.json` |
-| 3 | 同一条消息两个插件都想回 | 互斥抢单 | `bili-reply-claims.json` |
+| 3 | 同一条消息两个插件都想回 | 桥内抢单 | `缓存目录/claims.json` |
 | 4 | 某一侧该静默时还在动 | 插件闸门 + 文本分流 | `config.json` |
 
 ## 一、账号对齐（不再互相顶替）
@@ -107,7 +108,7 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 这是「这句话归谁」的判据：**收到的文本先在插件内部截出来打分，分数只决定归属，不决定拦不拦**——偏养鱼的走养鱼，其余全部走大肥鱼；拦不拦只看那一侧的闸门。
 
 - 文件：`$DSH_HOME/gate-lexicon.json`。**0.1.6 实测：最新版养鱼 0.4.6 / 大肥鱼 2.8.0 都不读这个文件**，它只影响桥自己的判定与试句；宿主是否接入，用「宿主联动」或 `bili_bridge_hosts` 查，页面会如实显示「已接入 / 未接入」。
-- 默认 **7 个词**，全归养鱼：下一个、安装、关闭、整一个、立刻进行、跑一次、下载（权重 1、阈值 0.5）。这就是 2026-11-14 主人在面板里定下的那一份；线上文件 `gate-lexicon.json` 不被覆盖，只在文件缺失时用这份种子。不够用就在面板里加，别指望种子覆盖所有说法。
+- 默认 **9 个词**，全归养鱼：下一个、安装、装一下、关闭、整一个、立刻进行、跑一次、下载（权重 1、阈值 0.5）。前 7 个是 2026-11-14 主人在面板里定下的；「装一下」是 0.1.6 补的口语变体（此前「帮我装一下」会漏到大肥鱼）。线上文件 `gate-lexicon.json` 不被覆盖，只在文件缺失时用这份种子。不够用就在面板里加，别指望种子覆盖所有说法。
 - 结构：
 
 ```json
@@ -115,7 +116,7 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 ```
 
 - **词至少两个字**（2026-11-14 定）：单字太容易误判——「发」「给」「看」在「我发了个视频」里也会命中。不足两字的词读入时直接丢弃，面板加词也会拦下来。
-- **side 预设**：明显指令口气的词归 `whale`（养鱼：安装 / 关闭 / 下一个 / 跑一次…）；其余口吻才归 `dafeiyu`（大肥鱼：看看 / 说说 / 在吗）。`both`（两边）仍可选，但基础词库不用。默认这 7 个全是 `whale`。
+- **side 预设**：明显指令口气的词归 `whale`（养鱼：安装 / 装一下 / 关闭 / 下一个 / 跑一次…）；其余口吻才归 `dafeiyu`（大肥鱼：看看 / 说说 / 在吗）。`both`（两边）仍可选，但基础词库不用。默认这 9 个全是 `whale`。
 - 打分：命中的词按**最长匹配**去重叠（「安装这个插件」里的「安装」只算一次）→ 分数 = `min(1, Σweight)` → `≥ threshold` 判给养鱼；其余一律归大肥鱼。没有第三档，也没有「谁都不回」。
 - 守卫：动词后紧跟「了 / 着 / 过」不计分；整句是叙述（"今天看了个视频"）且没有满分词命中时清零；纯社交（在吗 / 早安 / 晚安）不计分。
 - 面板只暴露 **词**、**side**、**阈值** 三样：加一个词就是按 1 计分，不让主人填数字。`weight` 仍在数据里：指令词 1，日常词 0.4（两个才够线），寒暄词 0（只列出、不计分）。
@@ -123,7 +124,7 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 - 词库只分归属：它不决定回不回，只决定这句话更像谁的口吻。要不要动，是闸门的事。
 - **公开评论是例外**：`not-owner` 与 `other-side` 只作用于私信与主人会话；视频评论、楼中楼、回复通知只看那一侧的「正常回复」闸门，不按归属拦人。
 - 面板：设置页与独立主页里都有「判定词库」一块，可增删词、改 side、改阈值、试判一句。
-- 结果会记一行到 `$DSH_HOME/whale-gate.jsonl`（`allow` / `reason` / `score` / 原文截断），排查时直接看这个文件。
+- 结果会记一行到缓存目录的 `decisions-YYYY-MM-DD.jsonl`（`allow` / `reason` / `score` / 原文截断），排查时直接看这个文件；目录和保留时长在设置页「本地缓存与判定日志」里改。
 
 试判示例（词库为默认种子）：
 
@@ -178,21 +179,25 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 
 ---
 
-## 五、两个插件不抢同一句
+## 五、桥内抢单与判定日志
 
-`$DSH_HOME/bili-reply-claims.json` 记「这条消息谁在处理」，10 分钟过期。判定分三层，任一层撞上都算被占：① 正文键 `kind:uid:sha1(归一文本)前12位`（去句首 @、全半角归一、去空白与标点、转小写）；② 来源键 `kind:uid:sha1(来源 id)前12位`（评论用 rpid——两个插件拿到的通知 id 不是一个命名空间，只能按来源 id 认）；③ 包含判定：同 kind、同 uid，归一后一方是另一方的子串且短的那段 ≥6 字。
+**抢单**：`缓存目录/claims.json` 记「这条消息谁在处理」，默认 10 分钟过期。键可以是评论 rpid、私信 id，也可以是一整段文本（超过 64 字符或含特殊字符自动取 sha256 前 32 位）。先到先得：`POST /api/claims {key, side}` 或工具 `bili_bridge_claim` 拿到 `claimed:true` 的一侧做，另一侧拿到 `claimed:false` + 持有人就跳过；同一侧再抢算续期，`release:true` 可主动释放。
 
-三方都会先 `claim()`：养鱼（`whale`）、大肥鱼自动回复（`dafeiyu`）、大肥鱼主人私信 Agent（`dafeiyu-owner`）。先到先得，另一方看到 `held-by-other` 就整条跳过——不进会话、不发回复，只确认回执防止重投。
+说清楚一件事：**抢单接口在桥这一侧，养鱼 0.4.6 / 大肥鱼 2.8.0 还没有调用它**（这两版的源码里没有桥的任何契约字符串，见下一节）。所以现在的抢单是「给宿主准备好的互斥能力」，桥内自测可用；不要以为装上桥就自动让两个插件互斥了。宿主哪天接上，`bili_bridge_hosts` 会显示「已接入」。
 
-大肥鱼内部也分开了：主人私信固定交给「主人私信 Agent」，自动回复那一路直接跳过主人的私信，不会同一封各回一次。
+**判定日志**：每次 `/api/route`、`/api/lexicon/test`、工具 `bili_bridge_route` 都会往 `缓存目录/decisions-YYYY-MM-DD.jsonl` 追加一行（时间、来源、原文前 200 字、side、mode、allow、reason、score），单文件超过 2MB 只留最近 500 行。
 
-这样同一条消息不会出现「两边都在回」或「一个回完另一个还在跑」的浪费。
+**缓存目录与保留时长**（设置页「本地缓存与判定日志」，或 `bili_bridge_storage` / `/api/storage`）：
+
+- 目录默认 `$DSH_HOME/bili-account-bridge/cache`，可以填绝对路径，也可以填相对桥数据目录的路径；留空回到默认。
+- 保留时长：1 天 / 7 天 / 自定义（0–3650 天，0 = 不按时长删），默认 7 天。
+- 自动清理**只在插件启动时跑一次**，以启动时刻为基准（用户 2026-11-25 的要求）；设置页也有「立即清理」按钮。只删本插件自己写的 `decisions-*.jsonl`，目录里别的东西不碰；总体积超过 24MB 时从最旧的判定文件开始删，保留时长设 0 也仍然生效。
 
 ---
 
 ## 界面：独立主页 + 设置页
 
-- **独立主页**：左侧导航的「B站桥」（图标是两端一线）。点它切到顶层页面，不占会话，一屏从上到下：登录态现状 → 插件闸门 → 文本分流 → 判定词库。
+- **独立主页**：左侧导航的「B站桥」（图标是两端一线）。点它切到顶层页面，不占会话，一屏从上到下：登录态现状 → 宿主联动 → 插件闸门 → 文本分流 → 判定词库 → 本地缓存与判定日志。
 - **设置页**：设置里的「B站桥」与主页同源同组件，只有一页，适合不离开会话时随手改。
 - 两处读写同一份状态，改哪边都一样。
 
@@ -207,6 +212,8 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 | `bili_bridge_route` | 只读预判：一段文本该交给谁、闸门是否放行 |
 | `bili_gate_lexicon` | 读词库；给 `text` 试判；给 `lexicon` 整份替换（只影响桥内判定） |
 | `bili_bridge_hosts` | 只读：宿主插件版本、是否接入桥的契约、两侧安全闸现状（0.1.6 新增） |
+| `bili_bridge_storage` | 读 / 改缓存目录与保留天数，可立即清理（0.1.6 新增） |
+| `bili_bridge_claim` | 桥内抢单：占位 / 续期 / 释放 / 列出当前抢单（0.1.6 新增） |
 
 ## 接口
 
@@ -222,6 +229,11 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 | GET | `/dsh-bili-bridge/api/lexicon` | 读判定词库 |
 | POST | `/dsh-bili-bridge/api/lexicon` | 整份替换词库：`{lexicon}` |
 | POST | `/dsh-bili-bridge/api/lexicon/test` | 只读试判：`{text, side}` → `{score, threshold, directive, hits, decision}` |
+| GET | `/dsh-bili-bridge/api/storage` | 缓存目录、占用、保留天数、上次清理、最近判定 |
+| POST | `/dsh-bili-bridge/api/storage` | 改目录 / 保留天数：`{dir?, retentionDays?}` |
+| POST | `/dsh-bili-bridge/api/storage/sweep` | 立刻清理一次 |
+| GET | `/dsh-bili-bridge/api/claims` | 列出当前未过期的抢单 |
+| POST | `/dsh-bili-bridge/api/claims` | 抢单：`{key, side, ttlMs?, release?}` |
 
 配置存放：`$DSH_HOME/bili-account-bridge/config.json`（原子写）。
 
@@ -236,15 +248,16 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 | `$DSH_HOME/bili-account-bridge/config.json` | 闸门与分流配置 |
 | `$DSH_HOME/bili-account-bridge/boot.log` | 启动/挂载诊断标记 |
 | `$DSH_HOME/gate-lexicon.json` | 判定词库（桥内判定使用；最新版宿主不读，见「0.1.6 与最新宿主」） |
-| `$DSH_HOME/whale-gate.jsonl` | 每次判断的记录（放行 / 拦下 / 理由 / 分数） |
-| `$DSH_HOME/bili-reply-claims.json` | 抢单记录（谁在处理哪一句，10 分钟过期） |
+| `缓存目录/decisions-YYYY-MM-DD.jsonl` | 每次判定的记录（来源 / 放行 / 理由 / 分数 / 原文截断），按天分文件 |
+| `缓存目录/claims.json` | 桥内抢单（谁在处理哪一句，默认 10 分钟过期） |
+| `缓存目录/sweep.json` | 最近一次清理的时间、原因、删了哪些文件 |
 
 ## 为什么它没挂上（boot.log）
 
 插件每次 `apply` 都会往 `$DSH_HOME/bili-account-bridge/boot.log` 追加一行标记：
-`apply:enter` / `apply:routes <n>` / `apply:tools ok` / `tool:throw <name> :: <stack>` / `apply:throw :: <stack>`。
+`apply:enter` / `apply:routes <n>` / `storage:sweep <reason> dir=… removed=n` / `apply:tools ok` / `tool:throw <name> :: <stack>` / `apply:throw :: <stack>`。
 
-排查顺序：路由 404 但 `boot.log` 里有 `apply:routes 5` → 说明挂上了又被回收，看后面有没有 `tool:throw`；整个文件没有今天的行 → 宿主没装到这份代码（看 profile 的 bundles 与 node_modules 副本）。
+排查顺序：路由 404 但 `boot.log` 里有 `apply:routes 11` → 说明挂上了又被回收，看后面有没有 `tool:throw`；整个文件没有今天的行 → 宿主没装到这份代码（看 profile 的 bundles 与 node_modules 副本）。
 已知坑：同一进程里插件被挂载两次时，第二次 `ctx.tools.register` 会因工具名重复抛错，把整条 fiber（含已注册的路由）一起带走——现在重复注册只记一行 `tool:throw` 并跳过，不再拖垮插件。
 
 ## 边界

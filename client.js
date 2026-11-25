@@ -104,11 +104,12 @@ window.__ModuleLoader__.load({
         h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
           h("div", { style: { fontWeight: 600, fontSize: "13px" } }, "文本分流"),
           h(Switch, { checked: r.enabled, label: "启用分流", onChange: (v) => props.patch({ routing: { enabled: v } }) })),
-        h("div", { style: { ...hint, margin: "4px 0 8px" } }, "只按文本判断：前缀在前、包含在后，都填就得同时满足；从上往下，第一条命中的算。没命中就正常回复。"),
+        h("div", { style: { ...hint, margin: "4px 0 8px" } }, "只按文本判断：前缀在前、包含在后，都填就得同时满足；从上往下，第一条命中的算，命中的规则会压过下面的词库判定。前缀写太短（如「帮我」）会把「帮我看看这个视频」这类闲聊也吞进来，建议写到动作词（帮我装 / 帮我下载 / 养鱼:）。"),
         rules.length ? rules.map((rule, i) => h("div", { key: rule.id, style: row },
           h("input", { type: "checkbox", checked: rule.enabled, onChange: (e) => applyRules(rules.map((x, j) => (j === i ? { ...x, enabled: e.target.checked } : x))) }),
           h("span", { style: { ...hint, width: "18px" } }, rule.id),
           h("input", { value: rule.when.prefix, placeholder: "前缀（如 养鱼:）", style: { ...input, width: "130px" }, onChange: (e) => setField(i, { when: { ...rule.when, prefix: e.target.value } }), onBlur: () => props.saveRules(rules) }),
+          (rule.when.prefix && Array.from(rule.when.prefix).length <= 2) ? h("span", { style: { ...hint, color: "#ffb020" }, title: "前缀太短会把闲聊也吞进来" }, "⚠ 太短") : null,
           h("input", { value: rule.when.contains, placeholder: "包含（可空）", style: { ...input, width: "110px" }, onChange: (e) => setField(i, { when: { ...rule.when, contains: e.target.value } }), onBlur: () => props.saveRules(rules) }),
           h("select", { value: rule.target, style: select, onChange: (e) => applyRules(rules.map((x, j) => (j === i ? { ...x, target: e.target.value } : x))) },
             h("option", { value: "whale" }, "养鱼"), h("option", { value: "dafeiyu" }, "大肥鱼")),
@@ -419,6 +420,90 @@ window.__ModuleLoader__.load({
               : "拦下（" + "那一侧闸门关着" + "）")) : null)
     }
 
+    /** 0.1.6 新增：本地缓存与判定日志（目录可改、保留 1d/7d/自定义，启动时清理）。 */
+    function CachePanel() {
+      const [st, setSt] = useState(null)
+      const [busy, setBusy] = useState("")
+      const [err, setErr] = useState("")
+      const [dir, setDir] = useState("")
+      const [days, setDays] = useState(7)
+      const [custom, setCustom] = useState(false)
+
+      const apply = (body) => {
+        setSt(body)
+        if (typeof body.dir === "string") setDir(body.dir)
+        if (typeof body.retentionDays === "number") {
+          setDays(body.retentionDays)
+          setCustom(![0, 1, 7].includes(body.retentionDays))
+        }
+      }
+
+      const load = useCallback(async () => {
+        try {
+          const res = await fetch(API + "/storage", { cache: "no-store" })
+          const body = await res.json()
+          if (!res.ok || body.ok === false) throw new Error(body.error || ("HTTP " + res.status))
+          apply(body)
+          setErr("")
+        } catch (e) { setErr(String(e && e.message || e)) }
+      }, [])
+      useEffect(() => { load() }, [load])
+
+      const post = useCallback(async (path, body, tag) => {
+        setBusy(tag); setErr("")
+        try {
+          const res = await fetch(API + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) })
+          const out = await res.json()
+          if (!res.ok || out.ok === false) throw new Error(out.error || ("HTTP " + res.status))
+          apply(out)
+          return out
+        } catch (e) { setErr(String(e && e.message || e)); return null } finally { setBusy("") }
+      }, [])
+
+      const kill = st && st.lastSweep
+      const u = (st && st.usage) || { files: 0, bytes: 0 }
+      const pick = (n) => { setDays(n); setCustom(false) }
+
+      return h("div", { style: box },
+        h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "10px", flexWrap: "wrap" } },
+          h("div", { style: { fontWeight: 600, fontSize: "13px" } }, "本地缓存与判定日志"),
+          h("span", { style: hint }, (u.files || 0) + " 个文件 · " + (u.bytes >= 1024 ? (u.bytes / 1024).toFixed(1) + " KB" : (u.bytes || 0) + " B"))),
+        h("div", { style: { ...hint, margin: "3px 0 8px" } }, "每次判定（分流 / 试句）写一行日志，桥内抢单也记在这里。目录可以自己定；保留 1 天 / 7 天 / 自定义天数，自动清理只在插件启动时跑一次，以启动时刻为基准。只删本插件自己写的 decisions-*.jsonl。"),
+
+        h("div", { style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+          h("span", { style: { ...label, width: "62px" } }, "目录"),
+          h("input", { value: dir, placeholder: "默认 <数据目录>/cache", style: { ...input, flex: "1 1 240px" }, onChange: (e) => setDir(e.target.value) }),
+          h("button", { style: btn, disabled: busy === "save", onClick: () => post("/storage", { dir, retentionDays: days }, "save") }, busy === "save" ? "保存中…" : "保存")),
+        h("div", { style: { ...hint, marginTop: "2px" } }, "相对路径按桥数据目录解析；留空回到默认位置。"),
+
+        h("div", { style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap", marginTop: "4px" } },
+          h("span", { style: { ...label, width: "62px" } }, "保留"),
+          [["1 天", 1], ["7 天", 7]].map(([t, n]) => h("button", {
+            key: n, style: { ...btn, borderColor: !custom && days === n ? "var(--dsw-alias-state-success-primary, #2bb673)" : "var(--dsw-alias-border-l2)" },
+            onClick: () => { pick(n); post("/storage", { dir, retentionDays: n }, "save") },
+          }, t)),
+          h("button", {
+            style: { ...btn, borderColor: custom ? "var(--dsw-alias-state-success-primary, #2bb673)" : "var(--dsw-alias-border-l2)" },
+            onClick: () => setCustom(true),
+          }, "自定义"),
+          custom ? h("input", {
+            type: "number", min: 0, max: 3650, value: String(days), style: { ...input, width: "80px" },
+            onChange: (e) => setDays(Math.max(0, Math.min(3650, Math.round(Number(e.target.value) || 0)))),
+            onBlur: () => post("/storage", { dir, retentionDays: days }, "save"),
+          }) : null,
+          h("span", { style: hint }, "0 = 不按时长删"),
+          h("button", { style: btn, disabled: busy === "sweep", onClick: () => post("/storage/sweep", {}, "sweep") }, busy === "sweep" ? "清理中…" : "立即清理")),
+
+        kill ? h("div", { style: { ...hint, marginTop: "6px" } },
+          "上次清理：" + new Date(kill.at).toLocaleString() + "（" + (kill.reason === "startup" ? "插件启动" : kill.reason === "manual" ? "手动" : "改配置") + "）· 删了 " + (kill.removedCount || 0) + " 个旧文件") : h("div", { style: { ...hint, marginTop: "6px" } }, "还没清理过。"),
+
+        (st && st.recent && st.recent.length) ? h("div", { style: { ...hint, marginTop: "6px", display: "flex", flexDirection: "column", gap: "2px" } },
+          h("span", { style: { fontWeight: 600 } }, "最近判定"),
+          st.recent.slice(0, 5).map((x, i) => h("span", { key: i },
+            new Date(x.at).toLocaleTimeString() + " · " + (x.kind || "route") + " · " + (x.side === "whale" ? "养鱼" : x.side === "dafeiyu" ? "大肥鱼" : "—") + (x.reason ? " · " + x.reason : "")))) : null,
+        err ? h("div", { style: { ...hint, color: "var(--dsw-alias-state-danger-primary)" } }, err) : null)
+    }
+
     /** 设置里的那一页：登录态 + 闸门 + 分流，全在同一页（不再拆两页）。 */
     function SettingsPage() {
       return h("div", { style: { maxWidth: "900px", display: "flex", flexDirection: "column", gap: "14px", color: "var(--dsw-alias-label-primary)" } },
@@ -428,6 +513,7 @@ window.__ModuleLoader__.load({
         h(BridgeSection, { embedded: true }),
         h(SettingsSection, { embedded: true }),
         h(LexiconPanel, { embedded: true }),
+        h(CachePanel, {}),
         h("div", { style: hint }, "词库是本插件的判定依据：在这里加的词，桥的试句与归属判定按它算；宿主插件是否接入，由「宿主联动」如实显示。"))
     }
 
@@ -440,6 +526,7 @@ window.__ModuleLoader__.load({
           h(BridgeSection, { embedded: true }),
           h(SettingsSection, { embedded: true }),
           h(LexiconPanel, { embedded: true }),
+          h(CachePanel, {}),
           h("div", { style: hint }, "这一页和设置里的「B站桥」共享同一份状态：这里看登录态、管闸门、排文本分流、维护判定词库，改完即时生效。左侧图标可随时切回来。")))
     }
 

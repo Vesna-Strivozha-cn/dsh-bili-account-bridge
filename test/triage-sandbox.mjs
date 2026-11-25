@@ -49,7 +49,7 @@ const ctx = {
 
 const { default: plugin } = await import('../index.js')
 plugin.apply(ctx)
-const need = ['/dsh-bili-bridge/api/route', '/dsh-bili-bridge/api/lexicon/test', '/dsh-bili-bridge/api/status', '/dsh-bili-bridge/api/hosts']
+const need = ['/dsh-bili-bridge/api/route', '/dsh-bili-bridge/api/lexicon/test', '/dsh-bili-bridge/api/status', '/dsh-bili-bridge/api/hosts', '/dsh-bili-bridge/api/storage', '/dsh-bili-bridge/api/storage/sweep', '/dsh-bili-bridge/api/claims']
 const missing = need.filter((p) => !routes.has(p))
 if (missing.length) { console.log('缺路由：', missing); process.exit(1) }
 
@@ -126,5 +126,17 @@ console.log('\n== 沙箱内插件状态 ==')
 console.log('version=' + st.json.version, '| status=' + st.json.status, '| guards.blockers=' + ((st.json.guards && st.json.guards.blockers) || []).length)
 console.log('hosts: whale ' + hosts.json.hosts.whale.version + ' aware=' + hosts.json.hosts.whale.bridgeAware + ' / dafeiyu ' + hosts.json.hosts.dafeiyu.version + ' aware=' + hosts.json.hosts.dafeiyu.bridgeAware)
 console.log('tools: ' + Object.keys(registry).join(', '))
+
+console.log('\n== 本地缓存 / 判定日志 ==')
+const storage = await call('/dsh-bili-bridge/api/storage', 'GET')
+console.log('dir=' + storage.json.dir + ' | retention=' + storage.json.retentionDays + '天 | files=' + storage.json.usage.files + ' | decisions=' + storage.json.usage.decisions)
+console.log('recent decisions=' + ((storage.json.recent || []).length) + ' 行，样例：' + ((storage.json.recent || [])[0] ? JSON.stringify(storage.json.recent[0]) : '无'))
+const swept = await call('/dsh-bili-bridge/api/storage/sweep', 'POST', {})
+console.log('手动清理：reason=' + swept.json.swept.reason + '，删了 ' + swept.json.swept.removedCount + ' 个')
+const c1 = await call('/dsh-bili-bridge/api/claims', 'POST', { key: 'rpid-9', side: 'whale', ttlMs: 60000 })
+const c2 = await call('/dsh-bili-bridge/api/claims', 'POST', { key: 'rpid-9', side: 'dafeiyu', ttlMs: 60000 })
+console.log('抢单：养鱼=' + c1.json.claimed + ' / 大肥鱼=' + c2.json.claimed + ' / 持有人=' + (c2.json.holder && c2.json.holder.side))
+const list = await call('/dsh-bili-bridge/api/claims', 'GET')
+console.log('当前抢单数=' + list.json.claims.length)
 console.log('\n沙箱目录：' + root)
 process.exit(0)
