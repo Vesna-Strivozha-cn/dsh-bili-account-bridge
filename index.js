@@ -171,7 +171,19 @@ export default {
       if (req.method !== 'GET') { json(res, 405, { ok: false }); return }
       const snap = rec.status()
       // 0.1.6：状态里直接带上"宿主是哪一版、接没接入桥的契约、有没有安全闸拦着"。
-      json(res, 200, { ...snap, version: VERSION, hosts: detectHosts(paths.dshHome), guards: snap.guards || readGuards(paths), storage: storageStatus() })
+      json(res, 200, {
+        ...snap,
+        version: VERSION,
+        hosts: detectHosts(paths.dshHome),
+        guards: snap.guards || readGuards(paths),
+        storage: storageStatus(),
+        // 三处显示位（设置页 / 侧栏 / 插件页内），客户端据此决定挂不挂对应槽位。
+        display: {
+          settings: cfg.showInSettings !== false,
+          sidebar: cfg.showInSidebar !== false,
+          pluginsTab: cfg.showInPluginsTab === true,
+        },
+      })
     })
 
     /** 只读：宿主插件探测（哪一版、源码里有没有桥的契约字符串）。?force=1 跳过 60 秒缓存。 */
@@ -204,6 +216,16 @@ export default {
       const body = JSON.parse((await readBody(req)) || '{}')
       if (typeof body.paused === 'boolean') rec.setPaused(body.paused)
       if (body.patch && typeof body.patch === 'object') {
+        // 三处显示全关 = 插件没有任何入口，连这一页都进不来，直接拦掉（参考整合包）。
+        const want = {
+          settings: typeof body.patch.showInSettings === 'boolean' ? body.patch.showInSettings : cfg.showInSettings !== false,
+          sidebar: typeof body.patch.showInSidebar === 'boolean' ? body.patch.showInSidebar : cfg.showInSidebar !== false,
+          pluginsTab: typeof body.patch.showInPluginsTab === 'boolean' ? body.patch.showInPluginsTab : cfg.showInPluginsTab === true,
+        }
+        if (!want.settings && !want.sidebar && !want.pluginsTab) {
+          json(res, 400, { ok: false, error: '三处显示至少留一处，否则就没有入口能关回来了' })
+          return
+        }
         try { cfg = saveConfig(paths.config, patchConfig(cfg, body.patch)) }
         catch (e) { json(res, 400, { ok: false, error: '配置没写进去：' + String(e?.message || e) }); return }
       }

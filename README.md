@@ -197,9 +197,11 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 
 ## 界面：独立主页 + 设置页
 
-- **独立主页**：左侧导航的「B站桥」（图标是两端一线）。点它切到顶层页面，不占会话，一屏从上到下：登录态现状 → 宿主联动 → 插件闸门 → 文本分流 → 判定词库 → 本地缓存与判定日志。
+- **独立主页**：左侧导航的「B站桥」（图标是两端一线）。点它切到顶层页面，不占会话，一屏从上到下：登录态现状 → 宿主联动 → 插件闸门 → 文本分流 → 判定词库 → 本地缓存与判定日志 → 显示位置。
 - **设置页**：设置里的「B站桥」与主页同源同组件，只有一页，适合不离开会话时随手改。
 - 两处读写同一份状态，改哪边都一样。
+- **显示位置**（两页最下面的「显示位置」卡片）：设置页内一栏 / 左侧栏入口 / 插件页内一栏，三处各有独立开关，点一下立刻重挂载、不用重启。关掉只是不挂入口，接口、数据与判定都还在。
+- 至少留一处：只剩最后一个是，那个开关会变灰、点不动（服务端也会用 400 拒绝三处全关），避免关完没有入口再打开。对应配置键 `showInSettings` / `showInSidebar` / `showInPluginsTab`（默认开 / 开 / 关）。
 
 ## 工具
 
@@ -219,12 +221,12 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/dsh-bili-bridge/api/status` | 登录态体检（含 `version` / `hosts` / `guards`） |
+| GET | `/dsh-bili-bridge/api/status` | 登录态体检（含 `version` / `hosts` / `guards` / `display` 三处显示位） |
 | GET | `/dsh-bili-bridge/api/hosts` | 宿主插件探测 + 安全闸（`?force=1` 跳过 60 秒缓存） |
 | POST | `/dsh-bili-bridge/api/heal` | 对齐两侧（带 confirm 才写） |
 | POST | `/dsh-bili-bridge/api/adopt` | 冲突后换绑 |
-| GET | `/dsh-bili-bridge/api/config` | 读配置 + 暂停状态 |
-| POST | `/dsh-bili-bridge/api/config` | 写配置：`{paused?, patch?}` |
+| GET | `/dsh-bili-bridge/api/config` | 读配置 + 暂停状态（含三处显示位） |
+| POST | `/dsh-bili-bridge/api/config` | 写配置：`{paused?, patch?}`；三处显示位全关会 400 拒绝 |
 | POST | `/dsh-bili-bridge/api/route` | 只读预判：`{text}` → `{decision, allow, side, mode, reason, rule, gate, scores}` |
 | GET | `/dsh-bili-bridge/api/lexicon` | 读判定词库 |
 | POST | `/dsh-bili-bridge/api/lexicon` | 整份替换词库：`{lexicon}` |
@@ -245,7 +247,7 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 | `$DSH_HOME/bili-account-bridge/events.jsonl` | 最近动作（镜像 / 冲突 / 暂停） |
 | `$DSH_HOME/bili-account-bridge/conflict.json` | 当前未解决的冲突（解决后自动删除） |
 | `$DSH_HOME/bili-account-bridge/history/` | 每次覆盖前的备份 |
-| `$DSH_HOME/bili-account-bridge/config.json` | 闸门与分流配置 |
+| `$DSH_HOME/bili-account-bridge/config.json` | 闸门、分流、缓存与显示位配置（`showIn*`） |
 | `$DSH_HOME/bili-account-bridge/boot.log` | 启动/挂载诊断标记 |
 | `$DSH_HOME/gate-lexicon.json` | 判定词库（桥内判定使用；最新版宿主不读，见「0.1.6 与最新宿主」） |
 | `缓存目录/decisions-YYYY-MM-DD.jsonl` | 每次判定的记录（来源 / 放行 / 理由 / 分数 / 原文截断），按天分文件 |

@@ -504,6 +504,73 @@ window.__ModuleLoader__.load({
         err ? h("div", { style: { ...hint, color: "var(--dsw-alias-state-danger-primary)" } }, err) : null)
     }
 
+    /** 0.1.6 新增：显示位置（参考整合包）—— 设置页 / 侧栏 / 插件页内三处独立开关。 */
+    function PlacementPanel() {
+      const [cfg, setCfg] = useState(null)
+      const [msg, setMsg] = useState("")
+      const [busy, setBusy] = useState(false)
+
+      const load = useCallback(async () => {
+        try {
+          const res = await fetch(API + "/config", { cache: "no-store" })
+          if (!res.ok) throw new Error("HTTP " + res.status)
+          const data = await res.json()
+          if (data && data.config) setCfg(data.config)
+        } catch (e) { setMsg("读取设置失败：" + (e && e.message ? e.message : e)) }
+      }, [])
+      useEffect(() => { load() }, [load])
+
+      const on = {
+        settings: !cfg || cfg.showInSettings !== false,
+        sidebar: !cfg || cfg.showInSidebar !== false,
+        pluginsTab: !!cfg && cfg.showInPluginsTab === true,
+      }
+      const count = (on.settings ? 1 : 0) + (on.sidebar ? 1 : 0) + (on.pluginsTab ? 1 : 0)
+      const locked = (key) => count <= 1 && on[key]
+
+      const save = async (key, value) => {
+        const next = { ...on, [key]: value }
+        if (!next.settings && !next.sidebar && !next.pluginsTab) { setMsg("三处至少留一处，最后剩的那个不能关"); return }
+        const field = key === "settings" ? "showInSettings" : key === "sidebar" ? "showInSidebar" : "showInPluginsTab"
+        setCfg((prev) => ({ ...(prev || {}), [field]: value }))
+        setPlacement(next)
+        setBusy(true)
+        setMsg("")
+        try {
+          const res = await fetch(API + "/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ patch: { [field]: value } }),
+          })
+          const data = await res.json().catch(() => null)
+          if (!res.ok || !data || !data.ok) { setMsg((data && data.error) || "保存失败"); setPlacement(on); return }
+          if (data.config) setCfg(data.config)
+          setMsg("已保存，入口立即生效（不用重启）")
+        } catch (e) {
+          setMsg("保存失败：" + (e && e.message ? e.message : e))
+          setPlacement(on)
+        } finally { setBusy(false) }
+      }
+
+      const rows = [
+        ["settings", "在设置里显示（设置 → 插件设置内一栏「B站桥」）"],
+        ["sidebar", "在侧边栏显示（左侧栏「B站桥」入口与主页）"],
+        ["pluginsTab", "在插件页内显示（插件页多一栏「B站桥」）"],
+      ]
+      return h("div", { style: box },
+        h("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } },
+          h("div", { style: { fontWeight: 600, fontSize: "13px" } }, "显示位置"),
+          h("div", { style: hint }, "三处互相独立，一点就生效，不用重启；关掉只是不挂载入口，接口与数据都还在。至少留一处：只剩一个时，那个开关会变灰、点不动。"),
+          rows.map(([key, text]) => h(Switch, {
+            key,
+            checked: on[key],
+            disabled: busy || locked(key),
+            label: text + (locked(key) ? "（最后剩这一个，不能关）" : ""),
+            onChange: (v) => save(key, v),
+          })),
+          msg ? h("div", { style: { ...hint, color: msg.startsWith("已保存") ? "#2bb673" : "var(--dsw-alias-state-danger-primary, #ff6b6b)" } }, msg) : null))
+    }
+
     /** 设置里的那一页：登录态 + 闸门 + 分流，全在同一页（不再拆两页）。 */
     function SettingsPage() {
       return h("div", { style: { maxWidth: "900px", display: "flex", flexDirection: "column", gap: "14px", color: "var(--dsw-alias-label-primary)" } },
@@ -514,6 +581,7 @@ window.__ModuleLoader__.load({
         h(SettingsSection, { embedded: true }),
         h(LexiconPanel, { embedded: true }),
         h(CachePanel, {}),
+        h(PlacementPanel, {}),
         h("div", { style: hint }, "词库是本插件的判定依据：在这里加的词，桥的试句与归属判定按它算；宿主插件是否接入，由「宿主联动」如实显示。"))
     }
 
@@ -527,6 +595,7 @@ window.__ModuleLoader__.load({
           h(SettingsSection, { embedded: true }),
           h(LexiconPanel, { embedded: true }),
           h(CachePanel, {}),
+          h(PlacementPanel, {}),
           h("div", { style: hint }, "这一页和设置里的「B站桥」共享同一份状态：这里看登录态、管闸门、排文本分流、维护判定词库，改完即时生效。左侧图标可随时切回来。")))
     }
 
@@ -540,32 +609,91 @@ window.__ModuleLoader__.load({
 
     const inject = ["slots"]
 
-    function apply(ctx) {
-      ctx.effect(
-        () => ctx.slots.inject("settings.section", () =>
-          ctx.slots.register(
-            { name: "settings.section", id: "bili-bridge", order: 7, label: () => "B站桥" },
-            SettingsPage,
-          ), "bili-bridge: settings section"),
-        "bili-bridge: settings section",
-      )
+    // 三处显示位（参考整合包）：设置页 / 侧栏 / 插件页内页签，各自独立开关。
+    // 开关一翻就整组挂上或整组撤掉，不动别的插件；至少留一处，否则就没有入口能关回来。
+    const PLACEMENT_KEYS = ["settings", "sidebar", "pluginsTab"]
+    const placement = { value: { settings: true, sidebar: true, pluginsTab: false }, subs: new Set() }
 
-      ctx.effect(
-        () => ctx.slots.inject("main", () =>
-          ctx.slots.register(
-            { name: "main", key: "bili-bridge" },
-            BridgeHome,
-          ), "bili-bridge: main panel"),
-        "bili-bridge: main panel",
-      )
-      ctx.effect(
-        () => ctx.slots.inject("sidebar.panellist", () =>
-          ctx.slots.register(
-            { name: "sidebar.panellist", id: "bili-bridge", order: 50, label: () => "B站桥" },
-            BridgeIcon,
-          ), "bili-bridge: sidebar panel"),
-        "bili-bridge: sidebar panel",
-      )
+    function normalizePlacement(raw) {
+      const next = { settings: true, sidebar: true, pluginsTab: false }
+      if (raw && typeof raw === "object") for (const key of PLACEMENT_KEYS) if (typeof raw[key] === "boolean") next[key] = raw[key]
+      if (!next.settings && !next.sidebar && !next.pluginsTab) next.sidebar = true
+      return next
+    }
+
+    function setPlacement(raw) {
+      const next = normalizePlacement(raw)
+      const same = PLACEMENT_KEYS.every((key) => placement.value[key] === next[key])
+      placement.value = next
+      if (same) return
+      for (const fn of [...placement.subs]) { try { fn(next) } catch (e) { /* 一个订阅出错不该拖垮别的 */ } }
+    }
+
+    function subscribePlacement(fn) {
+      placement.subs.add(fn)
+      return () => placement.subs.delete(fn)
+    }
+
+    // 每个显示位注册什么：开关一翻，整组挂上 / 整组撤掉。
+    const PLACEMENT_MOUNTS = {
+      settings: () => [
+        { slot: "settings.section", spec: { name: "settings.section", id: "bili-bridge", order: 7, label: () => "B站桥" }, Comp: SettingsPage },
+      ],
+      sidebar: () => [
+        { slot: "sidebar.panellist", spec: { name: "sidebar.panellist", id: "bili-bridge", order: 50, label: () => "B站桥" }, Comp: BridgeIcon },
+        { slot: "main", spec: { name: "main", key: "bili-bridge" }, Comp: BridgeHome },
+      ],
+      pluginsTab: () => [
+        { slot: "plugins.tab", spec: { name: "plugins.tab", id: "bili-bridge", order: 1, label: () => "B站桥" }, Comp: BridgeHome },
+      ],
+    }
+
+    function apply(ctx) {
+      const mounted = new Map()
+      const mount = (group, item) => {
+        const key = group + ":" + item.slot
+        if (mounted.has(key)) return
+        try {
+          const off = ctx.slots.inject(item.slot, () => ctx.slots.register(item.spec, item.Comp))
+          mounted.set(key, typeof off === "function" ? off : () => {})
+        } catch (e) {
+          // 宿主版本没有这个槽位时跳过，别的显示位照常
+        }
+      }
+      const unmount = (key) => {
+        const off = mounted.get(key)
+        if (!off) return
+        mounted.delete(key)
+        try { off() } catch (e) {}
+      }
+      const sync = (value) => {
+        const want = normalizePlacement(value)
+        for (const group of PLACEMENT_KEYS) {
+          const items = PLACEMENT_MOUNTS[group]()
+          if (want[group]) for (const item of items) mount(group, item)
+          else for (const item of items) unmount(group + ":" + item.slot)
+        }
+      }
+
+      ctx.effect(() => subscribePlacement(sync), "bili-bridge: display placement")
+      sync(placement.value)
+
+      // 启动时把落盘的显示位拉过来；服务端还没起好就保持默认，几秒内再补看几次。
+      let alive = true
+      const pull = async (left) => {
+        if (!alive) return
+        try {
+          const res = await fetch(API + "/config", { cache: "no-store" })
+          if (res.ok) {
+            const data = await res.json()
+            const c = data && data.config
+            if (alive && c) setPlacement({ settings: c.showInSettings !== false, sidebar: c.showInSidebar !== false, pluginsTab: c.showInPluginsTab === true })
+          }
+        } catch (e) { /* 读不到就先用默认三处 */ }
+        if (alive && left > 1) setTimeout(() => pull(left - 1), 2500)
+      }
+      pull(3)
+      ctx.effect(() => () => { alive = false }, "bili-bridge: display timer")
     }
 
     exports.apply = apply
@@ -576,6 +704,7 @@ window.__ModuleLoader__.load({
     exports.SettingsPage = SettingsPage
     exports.BridgeHome = BridgeHome
     exports.BridgeIcon = BridgeIcon
+    exports.PlacementPanel = PlacementPanel
 
     return module.exports
   },

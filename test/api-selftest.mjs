@@ -96,7 +96,20 @@ ok('非指令口吻归大肥鱼', link3.body.decision === 'dafeiyu' && link3.bod
 const status = await call('/dsh-bili-bridge/api/status', 'GET')
 ok('status 仍可用', status.code === 200 && status.body.ok !== false)
 
-ok('新工具已注册', ['bili_bridge_config', 'bili_bridge_route'].every((n) => toolsReg.some((t) => t.name === n)))
+ok('显示位默认：设置页与侧栏开、插件页关', cfg0.body.config.showInSettings === true && cfg0.body.config.showInSidebar === true && cfg0.body.config.showInPluginsTab === false)
+
+const allOff = await call('/dsh-bili-bridge/api/config', 'POST', JSON.stringify({ patch: { showInSettings: false, showInSidebar: false } }))
+ok('三处全关被 400 拦下', allOff.code === 400 && /至少留一处/.test(allOff.body.error))
+const afterOff = await call('/dsh-bili-bridge/api/config', 'GET')
+ok('被拦下后设置没被改坏', afterOff.body.config.showInSidebar === true && afterOff.body.config.showInSettings === true)
+
+const noSide = await call('/dsh-bili-bridge/api/config', 'POST', JSON.stringify({ patch: { showInSidebar: false } }))
+ok('只关侧栏能存下来', noSide.code === 200 && noSide.body.config.showInSidebar === false && noSide.body.config.showInSettings === true)
+const st2 = await call('/dsh-bili-bridge/api/status', 'GET')
+ok('status.display 跟着变', st2.body.display && st2.body.display.sidebar === false && st2.body.display.settings === true)
+await call('/dsh-bili-bridge/api/config', 'POST', JSON.stringify({ patch: { showInSidebar: true } }))
+
+ok('新工具已注册', ['bili_bridge_config', 'bili_bridge_route', 'bili_bridge_hosts'].every((n) => toolsReg.some((t) => t.name === n)))
 
 fs.rmSync(tmp, { recursive: true, force: true })
 console.log('')
