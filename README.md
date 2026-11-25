@@ -1,4 +1,6 @@
-# dsh-bili-account-bridge（B站桥）· 0.1.5
+# dsh-bili-account-bridge（B站桥）· 0.1.6
+
+> 已对 **养鱼 0.4.6** 与 **大肥鱼 2.8.0** 实测对齐（见下一节「0.1.6 与最新宿主」）。
 
 **一份 B站 登录态，两个插件共用；一句话进来，先判归谁，再判能不能动。**
 
@@ -14,6 +16,24 @@
 | 某一侧这会儿该安静 | 插件闸门：总开关 + 两侧各两个开关（行为处理 / 正常回复），关了就真的不动 |
 
 四者串起来才是完整的一道闸：**词库判归属 → 闸门判放行 → 抢单判归属到谁**。任何一处都没有「硬拦陌生人」的逻辑，评论区照常回，不按词库把人挡在外面。
+
+## 0.1.6 与最新宿主（实测，不虚构联动）
+
+这一版先去看宿主插件的源码，再决定桥能做什么。两个结论：
+
+1. **较新版养鱼（0.4.6）与大肥鱼（2.8.0）的源码里，已经搜不到 gate-lexicon / bili-account-bridge / dsh-bili-bridge 任何一处**。也就是说：桥的词库与闸门**只在桥自己的判定、试句与状态里生效**，宿主插件不会来读。0.1.5 的 README 写「两个插件共用同一份词库、gateIncoming 同一套判定」，在最新版上是不成立的；0.1.6 改成如实探测，不再这样写。
+2. 两侧各自都加了**自己的安全闸**，桥覆盖写之前必须先看它，**命中就不写**（force 也不绕过）：
+
+| 宿主 | 安全闸 | 桥的处理 |
+|---|---|---|
+| 养鱼 0.4.6 | ~/.bili-ai/pending-replies.json 里还有待审草稿时，它换登录态会拒绝写 | 桥也不覆盖养鱼凭据，状态页显示「养鱼还有 N 条待审草稿」 |
+| 大肥鱼 2.8.0 | restore-freeze.json 冷恢复冻结（reviewRequired:true） | 桥不写大肥鱼凭据，等你在它那边核验 |
+| 大肥鱼 2.8.0 | account-login-pending.json 有一次待确认的换号 | 这一轮不写，让它自己收尾 |
+| 大肥鱼 2.8.0 | 账本 account-binding.json 的 activeUid 与 bili_credential.json 的 dedeuserid 不一致 | 只提示：它下次启动会要求确认换号（这是它的设计，不是桥失败） |
+
+怎么自己看一眼：设置 → B站桥 → **宿主联动**（只读），或工具 bili_bridge_hosts，或 GET /dsh-bili-bridge/api/hosts。会给出两侧的包名、版本、安装目录、**源码里有没有桥的契约字符串**（「已接入 / 未接入」），以及上面这些闸的当前状态。
+
+另外一件事：0.1.5 覆盖写凭据只做 chmod 0600 —— 在 Windows 上这碰不到 NTFS ACL，等于没收权，还把宿主设好的 ACL 冲回继承权限。0.1.6 改成与宿主同一套 icacls /inheritance:r /grant:r *SID:(F)，失败只降级记录，不影响写文件本身。
 
 ## 三十秒上手
 
@@ -86,7 +106,7 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 
 这是「这句话归谁」的判据：**收到的文本先在插件内部截出来打分，分数只决定归属，不决定拦不拦**——偏养鱼的走养鱼，其余全部走大肥鱼；拦不拦只看那一侧的闸门。
 
-- 文件：`$DSH_HOME/gate-lexicon.json`，养鱼与大肥鱼共用同一份，改一次两边生效。
+- 文件：`$DSH_HOME/gate-lexicon.json`。**0.1.6 实测：最新版养鱼 0.4.6 / 大肥鱼 2.8.0 都不读这个文件**，它只影响桥自己的判定与试句；宿主是否接入，用「宿主联动」或 `bili_bridge_hosts` 查，页面会如实显示「已接入 / 未接入」。
 - 默认 **7 个词**，全归养鱼：下一个、安装、关闭、整一个、立刻进行、跑一次、下载（权重 1、阈值 0.5）。这就是 2026-11-14 主人在面板里定下的那一份；线上文件 `gate-lexicon.json` 不被覆盖，只在文件缺失时用这份种子。不够用就在面板里加，别指望种子覆盖所有说法。
 - 结构：
 
@@ -99,7 +119,7 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 - 打分：命中的词按**最长匹配**去重叠（「安装这个插件」里的「安装」只算一次）→ 分数 = `min(1, Σweight)` → `≥ threshold` 判给养鱼；其余一律归大肥鱼。没有第三档，也没有「谁都不回」。
 - 守卫：动词后紧跟「了 / 着 / 过」不计分；整句是叙述（"今天看了个视频"）且没有满分词命中时清零；纯社交（在吗 / 早安 / 晚安）不计分。
 - 面板只暴露 **词**、**side**、**阈值** 三样：加一个词就是按 1 计分，不让主人填数字。`weight` 仍在数据里：指令词 1，日常词 0.4（两个才够线），寒暄词 0（只列出、不计分）。
-- **和闸门联动**：分数 → 归 `whale` 或 `dafeiyu` → 查那一侧的 `action` / `reply` 开关 → 开着才放行，关着就拦下（理由 `gate-closed:whale.action` 这种）。两个插件里的 `gateIncoming` 与桥的 `/api/route` 用的是同一套结论，不会一个放一个拦。
+- **和闸门联动**：分数 → 归 `whale` 或 `dafeiyu` → 查那一侧的 `action` / `reply` 开关 → 开着才放行，关着就拦下（理由 `gate-closed:whale.action` 这种）。这套结论在桥的 `/api/route` 与面板「试一句」里一致；**宿主插件是否会来问桥，取决于它自己的版本**——最新版不会（见上一节），所以别把这里当成能拦住宿主插件的开关。
 - 词库只分归属：它不决定回不回，只决定这句话更像谁的口吻。要不要动，是闸门的事。
 - **公开评论是例外**：`not-owner` 与 `other-side` 只作用于私信与主人会话；视频评论、楼中楼、回复通知只看那一侧的「正常回复」闸门，不按归属拦人。
 - 面板：设置页与独立主页里都有「判定词库」一块，可增删词、改 side、改阈值、试判一句。
@@ -119,11 +139,13 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 | 看看说说 | 0 | 走大肥鱼（默认词库里没有这三个词；面板里加了才计分） |
 | 养成鱼闸门关掉后再发「安装这个插件」 | 1 但闸门关 | 拦下，理由 `gate-closed:whale.action` |
 
-覆盖范围：养鱼（私信 + 评论监听）、大肥鱼（私信自动回复、主人私信 Agent）。**公开评论**（视频下的评论、楼中楼、回复通知）不按归属硬拦：词库只给倾向，评论区本来就是回陌生人的地方，这里只查大肥鱼这一侧的「正常回复」闸门；两边都想回同一条时按 rpid 抢单，谁先抢到谁回。
+覆盖范围（**设计预期**，需要宿主插件调用桥的闸门；最新版宿主没有这条接线，实际只在桥内生效）：养鱼（私信 + 评论监听）、大肥鱼（私信自动回复、主人私信 Agent）。**公开评论**（视频下的评论、楼中楼、回复通知）不按归属硬拦：词库只给倾向，评论区本来就是回陌生人的地方，这里只查大肥鱼这一侧的「正常回复」闸门；两边都想回同一条时按 rpid 抢单，谁先抢到谁回。
 
 （2026-11-15 修：此前公开评论也走同一道拦截，非主人评论被判 `not-owner`、带养鱼动词的被判 `other-side`，大肥鱼的正常评论回复被整片卡住。）
 
-### 两块插件各自的闸门（判定对照）
+### 两块插件各自的闸门（判定对照 · 历史接线）
+
+> ⚠️ 0.1.6 实测：下表描述的是**桥与宿主插件约定过的接线**（`gateIncoming` / 抢单）。养鱼 0.4.6 与大肥鱼 2.8.0 的源码里已经没有这些调用，因此下表**在新版上只是设计对照**，不要据此以为闸门在宿主里生效。等宿主哪天重新接上（`bili_bridge_hosts` 会显示「已接入」），这张表才重新成立。
 
 | 场景 | 养鱼（dsh-bili-whale） | 大肥鱼（dsh-dafeiyu-life） |
 |---|---|---|
@@ -183,13 +205,15 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 | `bili_bridge_adopt` | 冲突后定夺：把某个 uid 定为这台机器的账号并铺到另一侧（`confirm:true`） |
 | `bili_bridge_config` | 读 / 改闸门与分流（不给 patch 即读） |
 | `bili_bridge_route` | 只读预判：一段文本该交给谁、闸门是否放行 |
-| `bili_gate_lexicon` | 读词库；给 `text` 试判；给 `lexicon` 整份替换 |
+| `bili_gate_lexicon` | 读词库；给 `text` 试判；给 `lexicon` 整份替换（只影响桥内判定） |
+| `bili_bridge_hosts` | 只读：宿主插件版本、是否接入桥的契约、两侧安全闸现状（0.1.6 新增） |
 
 ## 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/dsh-bili-bridge/api/status` | 登录态体检 |
+| GET | `/dsh-bili-bridge/api/status` | 登录态体检（含 `version` / `hosts` / `guards`） |
+| GET | `/dsh-bili-bridge/api/hosts` | 宿主插件探测 + 安全闸（`?force=1` 跳过 60 秒缓存） |
 | POST | `/dsh-bili-bridge/api/heal` | 对齐两侧（带 confirm 才写） |
 | POST | `/dsh-bili-bridge/api/adopt` | 冲突后换绑 |
 | GET | `/dsh-bili-bridge/api/config` | 读配置 + 暂停状态 |
@@ -205,13 +229,13 @@ dsh plugin add github:Vesna-Strivozha-cn/dsh-bili-account-bridge
 
 | 文件 | 内容 |
 |---|---|
-| `$DSH_HOME/bili-account-bridge/account.json` | 权威登录态（600 权限，只有当前用户可读写） |
+| `$DSH_HOME/bili-account-bridge/account.json` | 权威登录态（Windows 用 icacls 只留给当前用户；其它平台 0600） |
 | `$DSH_HOME/bili-account-bridge/events.jsonl` | 最近动作（镜像 / 冲突 / 暂停） |
 | `$DSH_HOME/bili-account-bridge/conflict.json` | 当前未解决的冲突（解决后自动删除） |
 | `$DSH_HOME/bili-account-bridge/history/` | 每次覆盖前的备份 |
 | `$DSH_HOME/bili-account-bridge/config.json` | 闸门与分流配置 |
 | `$DSH_HOME/bili-account-bridge/boot.log` | 启动/挂载诊断标记 |
-| `$DSH_HOME/gate-lexicon.json` | 两个插件共用的判定词库 |
+| `$DSH_HOME/gate-lexicon.json` | 判定词库（桥内判定使用；最新版宿主不读，见「0.1.6 与最新宿主」） |
 | `$DSH_HOME/whale-gate.jsonl` | 每次判断的记录（放行 / 拦下 / 理由 / 分数） |
 | `$DSH_HOME/bili-reply-claims.json` | 抢单记录（谁在处理哪一句，10 分钟过期） |
 

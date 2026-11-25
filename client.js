@@ -49,6 +49,25 @@ window.__ModuleLoader__.load({
         h("div", { style: { ...hint, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, s.path))
     }
 
+    /** 0.1.6 新增：宿主联动（只读探测 + 安全闸提示）。 */
+    function HostsCard(props) {
+      const hosts = props.hosts && props.hosts.hosts
+      const guards = props.guards || {}
+      if (!hosts) return null
+      const rows = ["whale", "dafeiyu"].map((k) => hosts[k]).filter(Boolean).map((x) => h("div", { key: x.side, style: { display: "flex", gap: "8px", alignItems: "baseline", flexWrap: "wrap", padding: "2px 0" } },
+        h("span", { style: { fontSize: "12.5px", width: "52px" } }, SIDE_TEXT[x.side] || x.side),
+        h("span", { style: { ...hint, color: x.present ? "inherit" : "#ffb020" } }, x.present ? (x.pkg + " " + (x.version || "?")) : "未安装"),
+        x.present ? h("span", { style: { ...hint, color: x.bridgeAware ? "#2bb673" : "#ffb020" } }, x.bridgeAware ? "已接入桥的契约" : "未接入桥的契约") : null))
+      const blockers = guards.blockers || []
+      const notes = guards.notes || []
+      return h("div", { style: box },
+        h("div", { style: { fontWeight: 600, fontSize: "13px" } }, "宿主联动"),
+        h("div", { style: { ...hint, margin: "2px 0 6px" } }, "只读探测：宿主插件装的是哪一版、源码里有没有桥的契约字符串。0.1.6 起不再宣称「共用词库」，以这里为准。"),
+        rows.length ? rows : h("div", { style: hint }, "没找到已安装的养鱼 / 大肥鱼。"),
+        blockers.map((b, i) => h("div", { key: "b" + i, style: { ...hint, color: "#ff6b6b" } }, "⛔ " + b.message)),
+        notes.map((n, i) => h("div", { key: "n" + i, style: { ...hint, color: "#ffb020" } }, "· " + n.message)))
+    }
+
     function Switch(props) {
       return h("label", { style: { display: "inline-flex", gap: "6px", alignItems: "center", fontSize: "12.5px", cursor: props.disabled ? "not-allowed" : "pointer", opacity: props.disabled ? 0.45 : 1 } },
         h("input", { type: "checkbox", checked: !!props.checked, disabled: !!props.disabled, onChange: (e) => props.onChange(e.target.checked) }),
@@ -61,7 +80,7 @@ window.__ModuleLoader__.load({
       return h("div", { style: box },
         h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
           h("div", { style: { fontWeight: 600, fontSize: "13px" } }, "插件闸门"),
-          h("div", { style: hint }, "闸门和词库是连着的：词库判给哪一侧，就看那一侧的开关。关掉「行为处理」，那一侧即使判成指令也不会进会话。"),
+          h("div", { style: hint }, "闸门与词库只在本插件的判定里生效：词库判给哪一侧，就看那一侧开关。宿主插件会不会来读桥的判定，见上面的「宿主联动」（0.1.6 实测 0.4.6 / 2.8.0 未接入）。"),
           h(Switch, { checked: gates.enabled, label: "启用闸门", onChange: (v) => props.patch({ gates: { enabled: v } }) })),
         h("div", { style: { ...hint, margin: "4px 0 8px" } }, "关掉哪一项，那一边就不许做对应的事；总开关关掉时只报告状态，不拦。"),
         ["whale", "dafeiyu"].map((side) => h("div", { key: side, style: { display: "flex", gap: "14px", alignItems: "center", flexWrap: "wrap", padding: "4px 0" } },
@@ -164,6 +183,8 @@ window.__ModuleLoader__.load({
           h(SideCard, { side: data.sides && data.sides.whale }),
           h(SideCard, { side: data.sides && data.sides.dafeiyu })),
 
+        h(HostsCard, { hosts: data.hosts, guards: data.guards }),
+
         data.conflict ? h("div", { style: { ...box, borderColor: "#ff6b6b" } },
           h("div", { style: { fontWeight: 600, fontSize: "13px", color: "#ff6b6b" } }, "冲突：" + (data.conflict.kind || "")),
           h("div", { style: { ...hint, marginTop: "4px" } }, data.conflict.message || ""),
@@ -256,7 +277,7 @@ window.__ModuleLoader__.load({
         err ? h("div", { style: { ...hint, color: "#ff6b6b" } }, err) : null)
     }
 
-    /** 判定词库：两个插件共用一份 gate-lexicon.json，这里可增删词、改侧别与权重。 */
+    /** 判定词库：<DSH_HOME>/gate-lexicon.json，这里可增删词、改侧别与权重（只影响桥自己的判定）。 */
     function LexiconPanel(props) {
       const [lex, setLex] = useState(null)
       const [err, setErr] = useState("")
@@ -352,7 +373,7 @@ window.__ModuleLoader__.load({
       return h("div", { style: box },
         h("div", { style: { display: "flex", alignItems: "baseline", gap: "10px", flexWrap: "wrap" } },
           h("div", { style: { fontWeight: 500 } }, "判定词库"),
-          h("span", { style: hint }, entries.length + " 个词 · 两个插件共用一份 · 命中即计分")),
+          h("span", { style: hint }, entries.length + " 个词 · 桥内判定共用 · 命中即计分")),
         h("div", { style: hint }, "分数只表示倾向：过阈值的判给养鱼，其余一律交给大肥鱼，没有「谁都不回」这一档。判给哪一侧，还要看那一侧的闸门开没开。改完要点「保存词库」。" ),
         h("div", { style: hint }, "预设：明显指令口气的词归「养鱼」，其余归「大肥鱼」；词至少两个字（单字容易误判，会被丢掉）。" ),
         h("div", { style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
@@ -407,7 +428,7 @@ window.__ModuleLoader__.load({
         h(BridgeSection, { embedded: true }),
         h(SettingsSection, { embedded: true }),
         h(LexiconPanel, { embedded: true }),
-        h("div", { style: hint }, "词库是两个插件共用的同一份：在这里加的词，养鱼和大肥鱼都按它判断。"))
+        h("div", { style: hint }, "词库是本插件的判定依据：在这里加的词，桥的试句与归属判定按它算；宿主插件是否接入，由「宿主联动」如实显示。"))
     }
 
     function BridgeHome() {

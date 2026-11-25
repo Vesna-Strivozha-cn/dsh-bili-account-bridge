@@ -1,7 +1,7 @@
 {
   "name": "dsh-bili-account-bridge",
-  "version": "0.1.5",
-  "description": "B站桥：养鱼（dsh-bili-whale）与大肥鱼（dsh-dafeiyu-life）共用一份 B站 登录态；每条消息先按共享词库定归属，再由两侧闸门决定谁动、谁静默，同一句只回一次。",
+  "version": "0.1.6",
+  "description": "B站桥：养鱼（dsh-bili-whale）与大肥鱼（dsh-dafeiyu-life）共用一份 B站 登录态；同账号自动对齐、异账号绝不互写；附带桥内判定词库与文本分流，并如实探测宿主插件版本与它自己的安全闸。",
   "type": "module",
   "main": "index.js",
   "exports": {

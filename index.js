@@ -7,6 +7,7 @@ import { createReconciler } from './lib/reconciler.mjs'
 import { loadConfig, saveConfig, patchConfig } from './lib/config.mjs'
 import { readLexicon, saveLexicon, scoreText, decideText } from './lib/lexicon-store.mjs'
 import { loadHostDeps } from './lib/hostdeps.mjs'
+import { detectHosts, readGuards, describeGuards } from './lib/hosts.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -37,6 +38,11 @@ function bootMark(msg) {
  */
 const hostDeps = await loadHostDeps()
 const defineTool = hostDeps?.defineTool || null
+
+/** 自己的版本号：设置页/状态接口要显示它（与 package.json 同源）。 */
+const VERSION = (() => {
+  try { return String(JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || '') } catch { return '' }
+})()
 
 const textOutput = {
   schema: { type: 'object', properties: {}, additionalProperties: true },
@@ -120,7 +126,18 @@ export default {
 
     route('/dsh-bili-bridge/api/status', async (req, res) => {
       if (req.method !== 'GET') { json(res, 405, { ok: false }); return }
-      json(res, 200, rec.status())
+      const snap = rec.status()
+      // 0.1.6：状态里直接带上"宿主是哪一版、接没接入桥的契约、有没有安全闸拦着"。
+      json(res, 200, { ...snap, version: VERSION, hosts: detectHosts(paths.dshHome), guards: snap.guards || readGuards(paths) })
+    })
+
+    /** 只读：宿主插件探测（哪一版、源码里有没有桥的契约字符串）。?force=1 跳过 60 秒缓存。 */
+    route('/dsh-bili-bridge/api/hosts', async (req, res) => {
+      if (req.method !== 'GET') { json(res, 405, { ok: false }); return }
+      const force = /[?&]force=1\b/.test(String(req.url || ''))
+      const hosts = detectHosts(paths.dshHome, { force })
+      const guards = readGuards(paths)
+      json(res, 200, { ok: true, version: VERSION, ...hosts, guards, summary: describeGuards(guards) })
     })
 
     route('/dsh-bili-bridge/api/heal', async (req, res) => {
@@ -156,7 +173,8 @@ export default {
       json(res, 200, decideText(body.text, cfg))
     })
 
-    // 判定词库：两个插件共用 <DSH_HOME>/gate-lexicon.json，这里读写同一份
+    // 判定词库：<DSH_HOME>/gate-lexicon.json。0.1.6 实测：养鱼 0.4.6 / 大肥鱼 2.8.0 的源码里
+    // 都没有读它 —— 词库只在桥自己的判定与试句里生效，宿主是否接入由 /api/hosts 如实报告。
     route('/dsh-bili-bridge/api/lexicon', async (req, res) => {
       if (req.method === 'GET') {
         const r = readLexicon()
@@ -218,7 +236,7 @@ export default {
 
     tool({
       name: 'bili_bridge_status',
-      description: '看 B站桥状态：本机绑定的 uid、养鱼与大肥鱼两侧各是哪个账号、是否有效、有没有冲突。只读，不改任何文件。',
+      description: '看 B站桥状态：本机绑定的 uid、养鱼与大肥鱼两侧各是哪个账号、是否有效、有没有冲突、宿主插件装的是哪一版、有没有被它自己的安全闸拦着。只读，不改任何文件。',
       parameters: {},
       async execute() { return rec.status() },
     })
@@ -257,8 +275,19 @@ export default {
     })
 
     tool({
+      name: 'bili_bridge_hosts',
+      description: '只读探测宿主插件：养鱼 / 大肥鱼装的是哪一版、源码里有没有桥的契约（gate-lexicon / bili-account-bridge / dsh-bili-bridge），以及它们自己的安全闸（待审草稿、冷恢复冻结、待确认换号、账本 uid 不一致）。不改任何文件。',
+      parameters: {},
+      async execute() {
+        const hosts = detectHosts(paths.dshHome, { force: true })
+        const guards = readGuards(paths)
+        return { ok: true, version: VERSION, ...hosts, guards, summary: describeGuards(guards) }
+      },
+    })
+
+    tool({
       name: 'bili_gate_lexicon',
-      description: '读写判定词库（两个插件共用）：每个词有 side（both/whale/dafeiyu），面板加词按 weight=1 计；老词仍带历史小权重。命中词累加 >= threshold（默认 0.5）判给养鱼，其余归大肥鱼（只定归属，不拦）。不给参数就是读；给 text 只试判；给 lexicon 就整份替换。',
+      description: '读写判定词库（桥内判定使用；最新版宿主插件并不读它，接入情况用 bili_bridge_hosts 查）：每个词有 side（both/whale/dafeiyu），面板加词按 weight=1 计；老词仍带历史小权重。命中词累加 >= threshold（默认 0.5）判给养鱼，其余归大肥鱼（只定归属，不拦）。不给参数就是读；给 text 只试判；给 lexicon 就整份替换。',
       parameters: {
         lexicon: {
           type: 'object',
@@ -281,7 +310,7 @@ export default {
 
     tool({
       name: 'bili_bridge_adopt',
-      description: '冲突之后由主人定夺：把某个 uid 定为这台机器的账号，并把它的登录态铺到另一侧。会覆盖另一侧现有登录态，必须 confirm:true。',
+      description: '冲突之后由主人定夺：把某个 uid 定为这台机器的账号，并把它的登录态铺到另一侧。会覆盖另一侧现有登录态，必须 confirm:true；若那一侧自己的安全闸拦着（待审草稿/冷恢复冻结/待确认换号），桥不写并说明原因。',
       parameters: {
         uid: { type: 'string', description: '要绑定的 B站 mid（数字字符串）。' },
         confirm: { type: 'boolean', description: '仅当主人明确要求换到这个账号时设 true。' },
