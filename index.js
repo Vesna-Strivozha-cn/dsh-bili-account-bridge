@@ -1,19 +1,23 @@
 /**
- * dsh-bili-account-bridge（B站桥）—— 制作通告：
- * 本文件在 DeepSeek Harness（DSH）会话中由 AI 助手与作者 Vesna-Strivozha-cn 协作产出。
+ * dsh-bili-account-bridge 0.2.0 —— host 半端
+ * 分选、共用状态、对齐各自只有一个入口：selection.mjs / shared-state.mjs / reconciler.mjs。
  */
 import { resolvePaths } from './lib/paths.mjs'
 import { createReconciler } from './lib/reconciler.mjs'
 import { loadConfig, saveConfig, patchConfig } from './lib/config.mjs'
-import { readLexicon, saveLexicon, scoreText, decideText } from './lib/lexicon-store.mjs'
-import { loadHostDeps } from './lib/hostdeps.mjs'
+import { readLexicon, saveLexicon, scoreText, LEXICON_VERSION } from './lib/lexicon-store.mjs'
+import { decide, normalizeLexicon } from './lib/selection.mjs'
 import { detectHosts, readGuards, describeGuards } from './lib/hosts.mjs'
 import { cacheDirOf, appendDecision, usage as cacheUsage, sweep as cacheSweep, readSweepState, readDecisions } from './lib/cache.mjs'
 import { claim as claimSlot, listClaims, releaseClaim } from './lib/claims.mjs'
+import { createSharedState } from './lib/shared-state.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
-/** 启动探针：宿主不给我们 stdout，激活/失败都写 $DSH_HOME/bili-account-bridge/boot.log。 */
+const VERSION = (() => {
+  try { return String(JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || '') } catch { return '' }
+})()
+
 function bootMark(msg) {
   try {
     const p = resolvePaths()
@@ -22,46 +26,33 @@ function bootMark(msg) {
   } catch {}
 }
 
-/**
- * dsh-bili-account-bridge —— host 半端
- * ============================================================================
- * 解决的问题：两个插件各自扫码，互相把对方的登录态顶掉。
- *   养鱼（dsh-bili-whale）读 ~/.bili-ai/credentials.json；
- *   大肥鱼（dsh-dafeiyu-life）读 $DSH_HOME/bili-duty/bili_credential.json。
- *   两份文件互不通气 —— 一边重新扫码，另一边就成了失效 cookie；它下次启动又自己扫，
- *   登录态于是在两套 cookie / 两个账号之间来回横跳。
- *
- * 桥只做四件事，全是本地文件 + 一次只读 nav 校验：
- *   1. 盯住两个文件（fs.watch + 10 秒兜底轮询）；
- *   2. 谁的有效就验谁（/x/web-interface/nav），只认本机账本绑定的那个 uid；
- *   3. 同一个 uid 的两套 cookie → 以较新的为准，原子覆盖另一边（覆盖前备份）；
- *   4. 不同 uid → 一个字节都不写，落 conflict.json，等主人用 bili_bridge_adopt 定夺。
- * ============================================================================
- */
-const hostDeps = await loadHostDeps()
-const defineTool = hostDeps?.defineTool || null
+// DSH 0.4 的兼容守卫：Context 的 getter / 服务形状变化时只降级对应接口，不拖垮整个 profile。
+function hostService(ctx, name) {
+  try { return ctx && typeof ctx.get === 'function' ? ctx.get(name) : undefined } catch { return undefined }
+}
+function effectRunner(ctx) {
+  return typeof ctx.effect === 'function' ? ctx.effect.bind(ctx) : (fn) => {
+    const dispose = fn()
+    return typeof dispose === 'function' ? dispose : () => {}
+  }
+}
 
-/** 自己的版本号：设置页/状态接口要显示它（与 package.json 同源）。 */
-const VERSION = (() => {
-  try { return String(JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || '') } catch { return '' }
-})()
+export { hostService, effectRunner }
 
 const textOutput = {
   schema: { type: 'object', properties: {}, additionalProperties: true },
   render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
 }
-
+const schema = (properties = {}, required = []) => ({ type: 'object', properties, ...(required.length ? { required } : {}), additionalProperties: false })
 const safe = (v) => {
-  if (v === undefined || v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v
+  if (v === undefined || v === null) return v
   try { return JSON.parse(JSON.stringify(v)) } catch { return String(v) }
 }
-
 const json = (res, code, obj) => {
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
-  res.end(JSON.stringify(obj))
+  try { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }) } catch {}
+  try { res.end(JSON.stringify(obj)) } catch {}
 }
-
-const readBody = (req, limit = 32 * 1024) => new Promise((resolve, reject) => {
+const readBody = (req, limit = 64 * 1024) => new Promise((resolve, reject) => {
   let size = 0
   const chunks = []
   req.on('data', (c) => {
@@ -69,7 +60,10 @@ const readBody = (req, limit = 32 * 1024) => new Promise((resolve, reject) => {
     if (size > limit) { reject(new Error('body too large')); req.destroy(); return }
     chunks.push(c)
   })
-  req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+  req.on('end', () => {
+    try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') : {}) }
+    catch { reject(new Error('请求体不是有效 JSON')) }
+  })
   req.on('error', reject)
 })
 
@@ -78,402 +72,426 @@ export default {
   inject: ['webServer', 'tools'],
   apply(ctx) {
     try {
-    bootMark('apply:enter')
-    const paths = resolvePaths()
-    bootMark('apply:paths ' + paths.dir)
-    const log = (...a) => { try { console.log('[bili-bridge]', ...a) } catch {} }
-    const rec = createReconciler({ paths, log })
-    let cfg = loadConfig(paths.config).config
-    bootMark('apply:cfg')
+      bootMark('apply:enter v' + VERSION)
+      const paths = resolvePaths()
+      const log = (...a) => { try { console.log('[bili-bridge]', ...a) } catch {} }
+      const web = (() => { try { return ctx.webServer || hostService(ctx, 'webServer') } catch { return hostService(ctx, 'webServer') } })()
+      const toolsService = (() => { try { return ctx.tools || hostService(ctx, 'tools') } catch { return hostService(ctx, 'tools') } })()
+      const runEffect = effectRunner(ctx)
+      const webReady = !!(web && typeof web.register === 'function')
+      const toolsReady = !!(toolsService && typeof toolsService.register === 'function')
+      if (!webReady) {
+        log('webServer.register unavailable (DSH API drift); routes disabled')
+        bootMark('apply:routes-disabled')
+      }
+      if (!toolsReady) {
+        log('tools.register unavailable (DSH API drift); tools disabled')
+        bootMark('apply:tools-disabled')
+      }
+      bootMark('apply:compat dsh0.4 web=' + webReady + ' tools=' + toolsReady)
+      const rec = createReconciler({ paths, log, onTick: (snap, trigger) => recordTick(snap, trigger) })
+      const shared = rec.shared
+      const loaded = loadConfig(paths.config)
+      let cfg = loaded.config
+      if (loaded.error) bootMark('config:fallback ' + loaded.error)
+      if (loaded.migrated) {
+        try { cfg = saveConfig(paths.config, cfg); bootMark('config:rewritten-v3') } catch (e) { bootMark('config:migrate-save-fail ' + (e?.message || e)) }
+      }
+      const storedLexicon = readLexicon()
+      if (storedLexicon.error) bootMark('lexicon:read-fail ' + storedLexicon.error)
+      else if (storedLexicon.migrated) {
+        try { saveLexicon(storedLexicon.lexicon, storedLexicon.file); bootMark('lexicon:rewritten-v' + LEXICON_VERSION) } catch (e) { bootMark('lexicon:migrate-save-fail ' + ((e && e.message) || e)) }
+      }
+      bootMark('apply:ready')
 
-    // ---- 本地缓存 / 判定日志（0.1.6 新增）----------------------------------
-    // 目录与保留时长都在设置页可改；自动清理只在插件启动时跑一次，以启动时刻为基准。
-    const storageOf = () => ({ dir: cacheDirOf(paths, cfg), retentionDays: cfg.storage.retentionDays })
-    let lastSweep = null
-    function runSweep(reason) {
-      const s = storageOf()
-      try {
-        lastSweep = cacheSweep(s.dir, { retentionDays: s.retentionDays, reason })
-        bootMark('storage:sweep ' + reason + ' dir=' + s.dir + ' removed=' + lastSweep.removedCount)
-      } catch (e) {
-        bootMark('storage:sweep-fail ' + reason + ' :: ' + ((e && e.message) || e))
-      }
-      return lastSweep
-    }
-    function storageStatus() {
-      const s = storageOf()
-      const u = cacheUsage(s.dir)
-      return {
-        dir: s.dir,
-        retentionDays: s.retentionDays,
-        usage: u,
-        lastSweep: lastSweep || readSweepState(s.dir),
-        recent: readDecisions(s.dir, 8),
-      }
-    }
-    function logDecision(kind, text, out) {
-      try {
+      const storageOf = () => ({ dir: cacheDirOf(paths, cfg), retentionDays: cfg.storage.retentionDays })
+      let lastSweep = null
+      function runSweep(reason) {
         const s = storageOf()
-        appendDecision(s.dir, {
-          kind,
-          text: String(text == null ? '' : text).slice(0, 200),
-          side: out?.side || '',
-          mode: out?.mode || '',
-          allow: out?.allow !== false,
-          reason: out?.reason || '',
-          score: out?.score ?? out?.scores?.whale ?? null,
-        })
-      } catch {}
-    }
-    runSweep('startup')
-
-    /** 与养鱼同一套信任判定：回环直接信；否则问 connection；拿不到就拒。 */
-    function trusted(req) {
-      const host = String(req.headers?.host ?? '').toLowerCase()
-      const h = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]
-      if (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1') return true
-      try {
-        const conn = ctx.get('connection')
-        if (conn && typeof conn.isTrusted === 'function') return conn.isTrusted(req) === true
-      } catch {}
-      return false
-    }
-
-    function fenced(req, res) {
-      if (!trusted(req)) { json(res, 403, { ok: false, error: '不受信任的访问来源' }); return true }
-      try {
-        const conn = ctx.get('connection')
-        if (conn && typeof conn.requestRejection === 'function') {
-          const code = conn.requestRejection(req)
-          if (code !== undefined && code !== null && code !== false) {
-            res.statusCode = typeof code === 'number' ? code : 403
-            res.end()
-            return true
+        try {
+          lastSweep = cacheSweep(s.dir, { retentionDays: s.retentionDays, reason })
+          bootMark('storage:sweep ' + reason + ' removed=' + lastSweep.removedCount)
+        } catch (e) { bootMark('storage:sweep-fail ' + reason + ' :: ' + ((e && e.message) || e)) }
+        return lastSweep
+      }
+      function storageStatus() {
+        const s = storageOf()
+        const all = readDecisions(s.dir, 400)
+        const isDecision = (x) => x && (x.kind === 'route' || x.kind === 'tool-route' || x.kind === 'lexicon-test')
+        return {
+          dir: s.dir, retentionDays: s.retentionDays, usage: cacheUsage(s.dir), lastSweep: lastSweep || readSweepState(s.dir),
+          recent: all.filter(isDecision).slice(0, 8),
+          recentProcess: all.slice(0, 24),
+        }
+      }
+      function appendAudit(entry) {
+        try { return appendDecision(storageOf().dir, entry) } catch { return false }
+      }
+      function recordTick(snap, trigger) {
+        const s = snap || {}
+        const sides = {}
+        for (const side of ['whale', 'dafeiyu']) {
+          const x = s.sides && s.sides[side]
+          if (!x) continue
+          sides[side] = {
+            exists: x.exists === true, verified: x.verified === true, uid: x.uid || '', uname: x.uname || '',
+            fingerprint: x.fingerprint || '', verifyError: x.verifyError || '', error: x.error || '',
           }
         }
-      } catch {}
-      return false
-    }
-
-    const disposers = []
-    function route(pathname, handler) {
-      disposers.push(ctx.webServer.register({
-        kind: 'exact',
-        path: pathname,
-        handler: async (req, res) => {
-          if (fenced(req, res)) return
-          try { await handler(req, res) } catch (e) { try { json(res, 500, { ok: false, error: String(e?.message || e) }) } catch {} }
-        },
-      }))
-    }
-
-    route('/dsh-bili-bridge/api/status', async (req, res) => {
-      if (req.method !== 'GET') { json(res, 405, { ok: false }); return }
-      const snap = rec.status()
-      // 0.1.6：状态里直接带上"宿主是哪一版、接没接入桥的契约、有没有安全闸拦着"。
-      json(res, 200, {
-        ...snap,
-        version: VERSION,
-        hosts: detectHosts(paths.dshHome),
-        guards: snap.guards || readGuards(paths),
-        storage: storageStatus(),
-        // 三处显示位（设置页 / 侧栏 / 插件页内），客户端据此决定挂不挂对应槽位。
-        display: {
-          settings: cfg.showInSettings !== false,
-          sidebar: cfg.showInSidebar !== false,
-          pluginsTab: cfg.showInPluginsTab === true,
-        },
-      })
-    })
-
-    /** 只读：宿主插件探测（哪一版、源码里有没有桥的契约字符串）。?force=1 跳过 60 秒缓存。 */
-    route('/dsh-bili-bridge/api/hosts', async (req, res) => {
-      if (req.method !== 'GET') { json(res, 405, { ok: false }); return }
-      const force = /[?&]force=1\b/.test(String(req.url || ''))
-      const hosts = detectHosts(paths.dshHome, { force })
-      const guards = readGuards(paths)
-      json(res, 200, { ok: true, version: VERSION, ...hosts, guards, summary: describeGuards(guards) })
-    })
-
-    route('/dsh-bili-bridge/api/heal', async (req, res) => {
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const body = JSON.parse((await readBody(req)) || '{}')
-      json(res, 200, await rec.tick({ force: body.force !== false, reason: 'manual-heal' }))
-    })
-
-    route('/dsh-bili-bridge/api/adopt', async (req, res) => {
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const body = JSON.parse((await readBody(req)) || '{}')
-      json(res, 200, await rec.adopt({ uid: body.uid, confirm: body.confirm === true }))
-    })
-
-    route('/dsh-bili-bridge/api/config', async (req, res) => {
-      if (req.method === 'GET') {
-        json(res, 200, { ok: true, paused: rec.isPaused(), config: cfg, file: paths.config })
-        return
+        const blockers = (s.guards && Array.isArray(s.guards.blockers)) ? s.guards.blockers.map((b) => ({ side: b.side, kind: b.kind, message: b.message })) : []
+        const notes = (s.guards && Array.isArray(s.guards.notes)) ? s.guards.notes.map((n) => ({ side: n.side, kind: n.kind, message: n.message })) : []
+        appendAudit({
+          kind: 'sync', trigger: String(trigger || 'auto'),
+          text: String(s.message || s.status || '').slice(0, 200),
+          content: {
+            status: s.status || '', message: s.message || '', paused: s.paused === true, boundUid: s.boundUid || '',
+            sides,
+            conflict: s.conflict ? { kind: s.conflict.kind || '', message: s.conflict.message || '', accounts: s.conflict.accounts || [] } : null,
+            blockers, notes,
+          },
+        })
       }
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const body = JSON.parse((await readBody(req)) || '{}')
-      if (typeof body.paused === 'boolean') rec.setPaused(body.paused)
-      if (body.patch && typeof body.patch === 'object') {
-        // 三处显示全关 = 插件没有任何入口，连这一页都进不来，直接拦掉（参考整合包）。
-        const want = {
-          settings: typeof body.patch.showInSettings === 'boolean' ? body.patch.showInSettings : cfg.showInSettings !== false,
-          sidebar: typeof body.patch.showInSidebar === 'boolean' ? body.patch.showInSidebar : cfg.showInSidebar !== false,
-          pluginsTab: typeof body.patch.showInPluginsTab === 'boolean' ? body.patch.showInPluginsTab : cfg.showInPluginsTab === true,
+      function recordSelection(kind, text, out) {
+        const raw = String(text == null ? '' : text)
+        const w = out?.scores?.whale || {}
+        const d = out?.scores?.dafeiyu || {}
+        appendAudit({
+          kind, text: raw.slice(0, 200), content: raw.slice(0, 8000),
+          channel: out?.input?.channel || '', sender: out?.input?.sender || '',
+          decision: out?.decision || '', selected: out?.selected || '', target: out?.target || '',
+          reason: out?.reason?.code || '', reasonMessage: out?.reason?.message || '',
+          ruleId: out?.rule?.id || '', score: Math.max(w.score || 0, d.score || 0),
+          scores: { whale: w.score || 0, dafeiyu: d.score || 0 },
+          hits: {
+            whale: (out?.hits?.whale || []).slice(0, 40).map((x) => x.word),
+            dafeiyu: (out?.hits?.dafeiyu || []).slice(0, 40).map((x) => x.word),
+          },
+        })
+        try { shared.saveSelection(out) } catch (e) { log('保存最近分选失败：' + (e?.message || e)) }
+      }
+      async function adoptRecorded(args) {
+        const out = await rec.adopt(args)
+        if (out && out.adopted) {
+          appendAudit({
+            kind: 'adopt', text: String(out.message || '').slice(0, 200),
+            content: {
+              adopted: out.adopted, from: out.from || '', to: out.to || '', mirrored: out.mirrored === true,
+              reason: out.reason || '', blocked: out.blocked || '', note: out.note || '',
+              status: out.status || '', message: out.message || '',
+            },
+          })
         }
-        if (!want.settings && !want.sidebar && !want.pluginsTab) {
-          json(res, 400, { ok: false, error: '三处显示至少留一处，否则就没有入口能关回来了' })
+        return out
+      }
+      const currentLexicon = () => readLexicon().lexicon
+      function select(text, options = {}) {
+        const lex = options.lexicon ? normalizeLexicon(options.lexicon) : currentLexicon()
+        return decide({ text, channel: options.channel, sender: options.sender }, cfg, { lexicon: lex, channel: options.channel, sender: options.sender })
+      }
+      runSweep('startup')
+
+      /** 与养鱼同一套信任判定：回环直接信；否则问 connection；拿不到就拒。 */
+      function trusted(req) {
+        const host = String(req.headers?.host ?? '').toLowerCase()
+        const h = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]
+        if (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1') return true
+        try {
+          const conn = hostService(ctx, 'connection')
+          if (conn && typeof conn.isTrusted === 'function') return conn.isTrusted(req) === true
+        } catch {}
+        return false
+      }
+      function fenced(req, res) {
+        if (!trusted(req)) { json(res, 403, { ok: false, error: '不受信任的访问来源' }); return true }
+        try {
+          const conn = hostService(ctx, 'connection')
+          if (conn && typeof conn.requestRejection === 'function') {
+            const code = conn.requestRejection(req)
+            if (code !== undefined && code !== null && code !== false) { res.statusCode = typeof code === 'number' ? code : 403; res.end(); return true }
+          }
+        } catch {}
+        return false
+      }
+
+      const disposers = []
+      function route(pathname, handler) {
+        if (!webReady) return
+        try {
+          const off = web.register({
+            kind: 'exact', path: pathname,
+            handler: async (req, res) => {
+              if (fenced(req, res)) return
+              try { await handler(req, res) } catch (e) { json(res, 400, { ok: false, error: String(e?.message || e) }) }
+            },
+          })
+          if (typeof off === 'function') disposers.push(off)
+          else bootMark('route:no-disposer ' + pathname)
+        } catch (e) {
+          const error = String((e && e.stack) || e)
+          log('route register failed: ' + pathname + ' :: ' + error)
+          bootMark('route:throw ' + pathname + ' :: ' + error)
+        }
+      }
+
+      const publicStatus = () => {
+        const hosts = detectHosts(paths.dshHome)
+        const guards = readGuards(paths)
+        return {
+          ok: true, version: VERSION, ...rec.status(), hosts, guards, guardsSummary: describeGuards(guards),
+          storage: storageStatus(), lastSelection: shared.get().lastSelection, config: cfg,
+          display: { settings: cfg.showInSettings !== false, sidebar: cfg.showInSidebar !== false, pluginsTab: cfg.showInPluginsTab === true },
+        }
+      }
+
+      route('/dsh-bili-bridge/api/status', async (req, res) => {
+        if (req.method !== 'GET') { json(res, 405, { ok: false }); return }
+        json(res, 200, publicStatus())
+      })
+
+      route('/dsh-bili-bridge/api/hosts', async (req, res) => {
+        if (req.method !== 'GET') { json(res, 405, { ok: false }); return }
+        const hosts = detectHosts(paths.dshHome, { force: /[?&]force=1\b/.test(String(req.url || '')) })
+        const guards = readGuards(paths)
+        json(res, 200, { ok: true, version: VERSION, ...hosts, guards, summary: describeGuards(guards) })
+      })
+
+      route('/dsh-bili-bridge/api/config', async (req, res) => {
+        if (req.method === 'GET') { json(res, 200, { ok: true, paused: rec.isPaused(), config: cfg, file: paths.config }); return }
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
+        try {
+          if (body.patch !== undefined) cfg = saveConfig(paths.config, patchConfig(cfg, body.patch))
+          json(res, 200, { ok: true, paused: rec.isPaused(), config: cfg })
+        } catch (e) { json(res, 400, { ok: false, error: '配置没写进去：' + String(e?.message || e) }) }
+      })
+
+      // 同步开关属于共用运行时状态，不再混进 config.json。
+      route('/dsh-bili-bridge/api/sync', async (req, res) => {
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
+        if (typeof body.paused !== 'boolean') { json(res, 400, { ok: false, error: 'paused 必须是布尔值' }); return }
+        rec.setPaused(body.paused)
+        json(res, 200, publicStatus())
+      })
+
+      route('/dsh-bili-bridge/api/heal', async (req, res) => {
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
+        json(res, 200, await rec.tick({ force: body.force !== false, reason: 'manual-heal' }))
+      })
+
+      route('/dsh-bili-bridge/api/adopt', async (req, res) => {
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
+        json(res, 200, await adoptRecorded({ uid: body.uid, confirm: body.confirm === true }))
+      })
+
+      route('/dsh-bili-bridge/api/route', async (req, res) => {
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
+        const out = select(body.text, body)
+        recordSelection('route', body.text, out)
+        json(res, 200, out)
+      })
+
+      route('/dsh-bili-bridge/api/lexicon', async (req, res) => {
+        if (req.method === 'GET') {
+          const r = readLexicon()
+          json(res, 200, { ok: !r.error, file: r.file, lexicon: r.lexicon, error: r.error })
           return
         }
-        try { cfg = saveConfig(paths.config, patchConfig(cfg, body.patch)) }
-        catch (e) { json(res, 400, { ok: false, error: '配置没写进去：' + String(e?.message || e) }); return }
-      }
-      json(res, 200, { ok: true, paused: rec.isPaused(), config: cfg })
-    })
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
+        try {
+          const r = saveLexicon(body.lexicon ?? body)
+          json(res, 200, { ok: true, file: r.file, lexicon: r.lexicon })
+        } catch (e) { json(res, 400, { ok: false, error: '词库没写进去：' + String(e?.message || e) }) }
+      })
 
-    route('/dsh-bili-bridge/api/route', async (req, res) => {
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const body = JSON.parse((await readBody(req)) || '{}')
-      const decision = decideText(body.text, cfg)
-      logDecision('route', body.text, decision)
-      json(res, 200, decision)
-    })
+      route('/dsh-bili-bridge/api/lexicon/test', async (req, res) => {
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
+        const lexicon = body.lexicon ? normalizeLexicon(body.lexicon) : currentLexicon()
+        const decision = select(body.text, { ...body, lexicon })
+        recordSelection('lexicon-test', body.text, decision)
+        json(res, 200, { ok: true, whale: scoreText(body.text, 'whale', lexicon), dafeiyu: scoreText(body.text, 'dafeiyu', lexicon), decision })
+      })
 
-    // 判定词库：<DSH_HOME>/gate-lexicon.json。0.1.6 实测：养鱼 0.4.6 / 大肥鱼 2.8.0 的源码里
-    // 都没有读它 —— 词库只在桥自己的判定与试句里生效，宿主是否接入由 /api/hosts 如实报告。
-    route('/dsh-bili-bridge/api/lexicon', async (req, res) => {
-      if (req.method === 'GET') {
-        const r = readLexicon()
-        json(res, 200, { ok: !r.error, file: r.file, lexicon: r.lexicon, error: r.error })
-        return
-      }
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const body = JSON.parse((await readBody(req)) || '{}')
-      try {
-        const r = saveLexicon(body.lexicon ?? body)
-        json(res, 200, { ok: true, file: r.file, lexicon: r.lexicon })
-      } catch (e) {
-        json(res, 400, { ok: false, error: '词库没写进去：' + String((e && e.message) || e) })
-      }
-    })
-
-    route('/dsh-bili-bridge/api/lexicon/test', async (req, res) => {
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const body = JSON.parse((await readBody(req)) || '{}')
-      const score = scoreText(body.text, body.side, body.lexicon)
-      const decision = decideText(body.text, cfg, { lexicon: body.lexicon })
-      logDecision('lexicon-test', body.text, decision)
-      json(res, 200, { ok: true, ...score, decision, gates: decision.gates, allow: decision.allow, side: decision.side, mode: decision.mode, reason: decision.reason })
-    })
-
-    // 本地缓存 / 判定日志：GET 看目录、用量、保留天数、上次清理；POST 改目录或保留时长。
-    route('/dsh-bili-bridge/api/storage', async (req, res) => {
-      if (req.method === 'GET') { json(res, 200, { ok: true, ...storageStatus() }); return }
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const body = JSON.parse((await readBody(req)) || '{}')
-      const patch = {}
-      if (body.dir !== undefined) {
-        if (typeof body.dir !== 'string') { json(res, 400, { ok: false, error: 'dir 必须是字符串' }); return }
-        if (body.dir.trim() && body.dir.trim().length < 3) { json(res, 400, { ok: false, error: '目录太短，换一个' }); return }
-        patch.dir = body.dir.trim()
-      }
-      if (body.retentionDays !== undefined) {
-        const n = Number(body.retentionDays)
-        if (!Number.isFinite(n) || n < 0 || n > 3650) { json(res, 400, { ok: false, error: '保留天数要在 0–3650 之间（0 = 不按时长删）' }); return }
-        patch.retentionDays = Math.round(n)
-      }
-      try {
-        cfg = saveConfig(paths.config, patchConfig(cfg, { storage: patch }))
-        const rep = runSweep('config')
-        json(res, 200, { ok: true, config: cfg, ...storageStatus(), swept: rep })
-      } catch (e) {
-        json(res, 400, { ok: false, error: '配置没写进去：' + String((e && e.message) || e) })
-      }
-    })
-
-    route('/dsh-bili-bridge/api/storage/sweep', async (req, res) => {
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const rep = runSweep('manual')
-      json(res, 200, { ok: true, swept: rep, ...storageStatus() })
-    })
-
-    // 桥内抢单：同一件事只让一边接手。没有 key 就列出当前未过期的抢单。
-    route('/dsh-bili-bridge/api/claims', async (req, res) => {
-      if (req.method === 'GET') {
-        const s = storageOf()
-        json(res, 200, { ok: true, file: s.dir, claims: listClaims(s.dir) })
-        return
-      }
-      if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
-      const body = JSON.parse((await readBody(req)) || '{}')
-      const s = storageOf()
-      if (body.release === true) { json(res, 200, { ok: true, ...releaseClaim(s.dir, { key: body.key, side: body.side }) }); return }
-      const out = claimSlot(s.dir, { key: body.key, side: body.side, ttlMs: body.ttlMs })
-      json(res, 200, out)
-    })
-
-    bootMark('apply:routes ' + disposers.length)
-
-    // 生命周期挂在宿主上：插件卸载时定时器与文件监听一起收掉，不留野进程。
-    ctx.effect(() => {
-      const off = rec.start({ intervalMs: 10000, watch: true })
-      return () => { try { off() } catch {} }
-    }, 'bili-bridge: watch both credential files')
-
-    ctx.effect(() => () => { for (const d of disposers) { try { d?.() } catch {} } }, 'bili-bridge: routes')
-
-    bootMark('apply:effects')
-
-    if (!defineTool) {
-      log('拿不到 defineTool，工具未注册（设置页仍可用）')
-      bootMark('apply:no-defineTool')
-      return
-    }
-
-    const tool = (spec) => {
-      bootMark('tool:begin ' + spec.name)
-      try {
-        const d = ctx.tools.register(defineTool({
-          ...spec,
-          output: textOutput,
-          async execute(args) { return safe(await spec.execute(args)) },
-        }))
-        bootMark('tool:ok ' + spec.name)
-        return d
-      } catch (e) {
-        // 重复注册（同一进程里被挂载两次）不该把整个插件连路由一起带走：记一笔、跳过这一件。
-        bootMark('tool:throw ' + spec.name + ' :: ' + ((e && e.stack) || e))
-        return null
-      }
-    }
-
-    tool({
-      name: 'bili_bridge_status',
-      description: '看 B站桥状态：本机绑定的 uid、养鱼与大肥鱼两侧各是哪个账号、是否有效、有没有冲突、宿主插件装的是哪一版、有没有被它自己的安全闸拦着。只读，不改任何文件。',
-      parameters: {},
-      async execute() { return rec.status() },
-    })
-
-    tool({
-      name: 'bili_bridge_heal',
-      description: '立刻对齐一次：用有效的那份登录态覆盖失效/较旧的那份（同 uid 才覆盖，覆盖前备份）。不改账号身份，只写本地文件。',
-      parameters: { confirm: { type: 'boolean', description: '确认现在就写（会覆盖另一侧旧的登录态）；不传则只检查不写。' } },
-      async execute(args) {
-        if (args?.confirm !== true) {
-          const s = await rec.tick({ force: false, reason: 'dry-check' })
-          return { ok: true, dryRun: true, wouldBe: s.status, message: s.message, sides: s.sides, conflict: s.conflict }
-        }
-        return rec.tick({ force: true, reason: 'manual-heal' })
-      },
-    })
-
-    tool({
-      name: 'bili_bridge_config',
-      description: '读 / 改 B站桥的两个功能开关：插件闸门（养鱼、大肥鱼各自的「行为处理」「正常回复」）与文本分流（按前置文本条件决定一段话交给谁）。不给 patch 就是读。',
-      parameters: { patch: { type: 'object', additionalProperties: true, properties: {}, description: '{"gates":{"enabled":true,"whale":{"action":true,"reply":true},"dafeiyu":{"action":true,"reply":true}},"routing":{"enabled":true,"caseInsensitive":true,"rules":[{"id":"r1","enabled":true,"when":{"prefix":"养鱼:","contains":""},"target":"whale","mode":"both","note":""}]}}' } },
-      async execute(args) {
-        if (args && args.patch && typeof args.patch === 'object') {
-          cfg = saveConfig(paths.config, patchConfig(cfg, args.patch))
-          return { ok: true, changed: true, config: cfg, file: paths.config }
-        }
-        return { ok: true, config: cfg, file: paths.config }
-      },
-    })
-
-    tool({
-      name: 'bili_bridge_route',
-      description: '只读预判：拿一段文本，按当前分流规则判断该交给养鱼、大肥鱼，还是正常回复；同时报告对应插件闸门是否放行。不改任何文件。',
-      parameters: { text: { type: 'string', description: '要判断的原文' } },
-      async execute(args) {
-        const out = decideText(args?.text, cfg)
-        logDecision('tool-route', args?.text, out)
-        return out
-      },
-    })
-
-    tool({
-      name: 'bili_bridge_hosts',
-      description: '只读探测宿主插件：养鱼 / 大肥鱼装的是哪一版、源码里有没有桥的契约（gate-lexicon / bili-account-bridge / dsh-bili-bridge），以及它们自己的安全闸（待审草稿、冷恢复冻结、待确认换号、账本 uid 不一致）。不改任何文件。',
-      parameters: {},
-      async execute() {
-        const hosts = detectHosts(paths.dshHome, { force: true })
-        const guards = readGuards(paths)
-        return { ok: true, version: VERSION, ...hosts, guards, summary: describeGuards(guards) }
-      },
-    })
-
-    tool({
-      name: 'bili_bridge_storage',
-      description: '本地缓存与判定日志：看目录、占用、保留天数、上次清理；也能改目录 / 保留天数（0 = 不按时长删）或立刻清理一次。自动清理只在插件启动时跑，以启动时刻为基准；只会删本插件自己写的 decisions-*.jsonl。',
-      parameters: {
-        dir: { type: 'string', description: '可选：日志目录（绝对路径；相对路径按桥数据目录解析；空字符串 = 回到默认 <数据目录>/cache）' },
-        retentionDays: { type: 'number', description: '可选：保留天数，1 天 / 7 天 / 自定义（0–3650，0 = 不按时长删）' },
-        sweep: { type: 'boolean', description: '可选：传 true 立刻清理一次' },
-      },
-      async execute(args) {
+      route('/dsh-bili-bridge/api/storage', async (req, res) => {
+        if (req.method === 'GET') { json(res, 200, { ok: true, ...storageStatus() }); return }
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
         const patch = {}
-        if (typeof args?.dir === 'string') patch.dir = args.dir.trim()
-        if (args?.retentionDays !== undefined) patch.retentionDays = Number(args.retentionDays)
-        if (Object.keys(patch).length) {
+        if (body.dir !== undefined) patch.dir = String(body.dir).trim()
+        if (body.retentionDays !== undefined) patch.retentionDays = Number(body.retentionDays)
+        try {
           cfg = saveConfig(paths.config, patchConfig(cfg, { storage: patch }))
-          runSweep('config')
-        }
-        if (args?.sweep === true) runSweep('manual')
-        return { ok: true, config: cfg.storage, ...storageStatus() }
-      },
-    })
+          json(res, 200, { ok: true, config: cfg, swept: runSweep('config'), ...storageStatus() })
+        } catch (e) { json(res, 400, { ok: false, error: '配置没写进去：' + String(e?.message || e) }) }
+      })
 
-    tool({
-      name: 'bili_bridge_claim',
-      description: '桥内抢单：给一件事（评论 rpid / 私信 id / 一段文本）占位，同一时刻只让一边接手，另一边会拿到 claimed:false 与持有人。默认 10 分钟过期；不给 key 就列出当前未过期的抢单。只写本地缓存文件，不碰账号。',
-      parameters: {
-        key: { type: 'string', description: '可选：要占位的键（rpid、私信 id 或整段文本都可以）' },
-        side: { type: 'string', description: '可选：whale（养鱼）或 dafeiyu（大肥鱼）' },
-        ttlMs: { type: 'number', description: '可选：占位时长（毫秒），默认 10 分钟' },
-        release: { type: 'boolean', description: '可选：传 true 释放自己占的位' },
-      },
-      async execute(args) {
+      route('/dsh-bili-bridge/api/storage/sweep', async (req, res) => {
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        json(res, 200, { ok: true, swept: runSweep('manual'), ...storageStatus() })
+      })
+
+      route('/dsh-bili-bridge/api/claims', async (req, res) => {
+        if (req.method === 'GET') { const s = storageOf(); json(res, 200, { ok: true, file: s.dir, claims: listClaims(s.dir) }); return }
+        if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+        const body = await readBody(req)
         const s = storageOf()
-        if (args?.release === true) return { ok: true, ...releaseClaim(s.dir, { key: args?.key, side: args?.side }) }
-        if (!args?.key) return { ok: true, claims: listClaims(s.dir) }
-        return claimSlot(s.dir, { key: args.key, side: args.side, ttlMs: args.ttlMs })
-      },
-    })
+        if (body.release === true) { json(res, 200, { ok: true, ...releaseClaim(s.dir, { key: body.key, side: body.side }) }); return }
+        json(res, 200, claimSlot(s.dir, { key: body.key, side: body.side, ttlMs: body.ttlMs }))
+      })
 
-    tool({
-      name: 'bili_gate_lexicon',
-      description: '读写判定词库（桥内判定使用；最新版宿主插件并不读它，接入情况用 bili_bridge_hosts 查）：每个词有 side（both/whale/dafeiyu），面板加词按 weight=1 计；老词仍带历史小权重。命中词累加 >= threshold（默认 0.5）判给养鱼，其余归大肥鱼（只定归属，不拦）。不给参数就是读；给 text 只试判；给 lexicon 就整份替换。',
-      parameters: {
-        lexicon: {
-          type: 'object',
-          additionalProperties: true,
-          properties: {},
-          description: '{"threshold":0.5,"entries":[{"word":"帮我","side":"both","weight":1}]}',
+      runEffect(() => {
+        const off = rec.start({ intervalMs: 10000, watch: true })
+        return () => { try { off() } catch {} }
+      }, 'bili-bridge: watch both credential files')
+      runEffect(() => () => { for (const d of disposers) { try { d?.() } catch {} } }, 'bili-bridge: routes')
+      bootMark('apply:routes ' + disposers.length)
+
+      // 当前 DSH 的 ctx.tools.register(tool: ToolDefinition) 直接接收 {name,description,parameters:<JSON Schema>,output,execute}。
+      // 不再经过旧版的 defineTool 适配层（那会把作者 DSL 当成 JSON Schema，或把扁平参数直接交给当前注册表）。
+      const tools = []
+      const addTool = (def) => {
+        if (!toolsReady) return
+        try {
+          const off = toolsService.register({ ...def, output: textOutput, execute: async (args) => safe(await def.execute(args && typeof args === 'object' ? args : {})) })
+          tools.push(off)
+          bootMark('tool:ok ' + def.name)
+        } catch (e) { bootMark('tool:throw ' + def.name + ' :: ' + ((e && e.stack) || e)) }
+      }
+
+      addTool({
+        name: 'bili_bridge_status',
+        description: '看 B站桥状态：绑定的 uid、养鱼/大肥鱼两侧账号与能否写入、是否冲突、宿主版本与启用状态、共用状态 revision，以及最近的本地处理记录。只读。',
+        parameters: schema(),
+        async execute() { return publicStatus() },
+      })
+
+      addTool({
+        name: 'bili_bridge_route',
+        description: '只读分选：按优先级规则 → 双侧词命中数 → 默认目标，输出 route/silent/disabled/blocked、selected、原因与分数。只决定交给哪一侧，不改宿主的处理方式，也不代表宿主已接入或会自动执行。',
+        parameters: schema({
+          text: { type: 'string', description: '待判断原文' },
+          channel: { type: 'string', enum: ['dm', 'comment', 'dynamic', 'live', 'other'], description: '渠道，默认 dm' },
+          sender: { type: 'string', enum: ['owner', 'other', 'unknown'], description: '发送者身份，默认 unknown' },
+        }, ['text']),
+        async execute(args) {
+          const out = select(args.text, args)
+          recordSelection('tool-route', args.text, out)
+          return out
         },
-        text: { type: 'string', description: '可选：只判断一段文本的分值（只读预览）' },
-      },
-      async execute(args) {
-        if (args && typeof args.text === 'string') return { ok: true, ...scoreText(args.text, args.side) }
-        if (args && args.lexicon && typeof args.lexicon === 'object') {
-          const r = saveLexicon(args.lexicon)
-          return { ok: true, changed: true, file: r.file, lexicon: r.lexicon }
-        }
-        const r = readLexicon()
-        return { ok: !r.error, file: r.file, lexicon: r.lexicon, error: r.error }
-      },
-    })
+      })
 
-    tool({
-      name: 'bili_bridge_adopt',
-      description: '冲突之后由主人定夺：把某个 uid 定为这台机器的账号，并把它的登录态铺到另一侧。会覆盖另一侧现有登录态，必须 confirm:true；若那一侧自己的安全闸拦着（待审草稿/冷恢复冻结/待确认换号），桥不写并说明原因。',
-      parameters: {
-        uid: { type: 'string', description: '要绑定的 B站 mid（数字字符串）。' },
-        confirm: { type: 'boolean', description: '仅当主人明确要求换到这个账号时设 true。' },
-      },
-      async execute(args) { return rec.adopt({ uid: args?.uid, confirm: args?.confirm === true }) },
-    })
-    bootMark('apply:tools ok')
-    } catch (e) { bootMark('apply:throw :: ' + ((e && e.stack) || e)); throw e }
+      addTool({
+        name: 'bili_bridge_config',
+        description: '读 / 改 0.2.0 配置。patch 可含 selection{enabled,defaultTarget,caseInsensitive}、storage{dir,retentionDays}、uiStyle(native|classic) 和三个入口显示位。规则和词都在 gate-lexicon；处理方式选项已移除。',
+        parameters: schema({
+          patch: { type: 'object', additionalProperties: true, description: '部分更新；省略则只读' },
+        }),
+        async execute(args) {
+          if (args.patch && typeof args.patch === 'object') {
+            cfg = saveConfig(paths.config, patchConfig(cfg, args.patch))
+            return { ok: true, changed: true, config: cfg, file: paths.config }
+          }
+          return { ok: true, config: cfg, file: paths.config }
+        },
+      })
+
+      addTool({
+        name: 'bili_bridge_heal',
+        description: '按当前凭据与宿主安全闸对齐一次。不传 confirm:true 不执行、只返回当前状态和只读闸门；传 confirm:true 才尝试对齐。',
+        parameters: schema({ confirm: { type: 'boolean', description: '确认允许写入时传 true' } }),
+        async execute(args) {
+          if (args.confirm !== true) {
+            const guards = readGuards(paths)
+            return { ...rec.status(), guards, guardsSummary: describeGuards(guards), dryRun: true }
+          }
+          return rec.tick({ force: true, reason: 'manual-heal' })
+        },
+      })
+
+      addTool({
+        name: 'bili_bridge_adopt',
+        description: '冲突后由主人定夺账号 uid。必须 confirm:true；若目标侧受宿主保护，桥会拒绝写入。',
+        parameters: schema({ uid: { type: 'string', description: 'B站 mid（数字）' }, confirm: { type: 'boolean', description: '明确确认换号才传 true' } }, ['uid']),
+        async execute(args) { return adoptRecorded({ uid: args.uid, confirm: args.confirm === true }) },
+      })
+
+      addTool({
+        name: 'bili_bridge_hosts',
+        description: '探测养鱼/大肥鱼已装版本、当前 DSH profile 是否启用（bundles 与 cordis.patch）、是否认桥的契约字符串，以及它们自己的安全闸与暂停文件。只读。',
+        parameters: schema(),
+        async execute() {
+          const guards = readGuards(paths)
+          return { ok: true, version: VERSION, ...detectHosts(paths.dshHome, { force: true }), guards, summary: describeGuards(guards) }
+        },
+      })
+
+      addTool({
+        name: 'bili_gate_lexicon',
+        description: '读写桥内统一的词库（只影响桥内分选/试句）。同一份 entries 里，普通词是 {id,kind:"word",word,side}，规则是 {id,kind:"rule",enabled,priority,when:{prefix,contains,excludes,channels,sender},target,note}。规则先按优先级匹配，未命中时比较两侧命中词数。给 text 只试判；给 lexicon 整份替换。宿主不读它。',
+        parameters: schema({
+          text: { type: 'string', description: '可选：只试判这段文本' },
+          side: { type: 'string', enum: ['whale', 'dafeiyu'], description: '试判时只展示该侧分值' },
+          lexicon: { type: 'object', additionalProperties: true, description: "可选：{entries:[...]}；普通词 {id,kind:'word',word,side:'whale'|'dafeiyu'}；规则 {id,kind:'rule',enabled,priority,when:{prefix,contains,excludes,channels,sender},target:'whale'|'dafeiyu'|'none',note}。规范版本 4。" },
+        }),
+        async execute(args) {
+          if (typeof args.text === 'string') {
+            const lex = args.lexicon ? normalizeLexicon(args.lexicon) : currentLexicon()
+            return { ok: true, ...(args.side ? scoreText(args.text, args.side, lex) : { whale: scoreText(args.text, 'whale', lex), dafeiyu: scoreText(args.text, 'dafeiyu', lex) }), decision: select(args.text, { lexicon: lex }) }
+          }
+          if (args.lexicon && typeof args.lexicon === 'object') {
+            const r = saveLexicon(args.lexicon)
+            return { ok: true, changed: true, file: r.file, lexicon: r.lexicon }
+          }
+          const r = readLexicon()
+          return { ok: !r.error, file: r.file, lexicon: r.lexicon, error: r.error }
+        },
+      })
+
+      addTool({
+        name: 'bili_bridge_storage',
+        description: '查看/修改本地处理记录目录与保留天数，或立刻清理本插件日志（分选、同步处理与人工接管，含内容）。仅写本机文件。0 天 = 不按时长删。',
+        parameters: schema({
+          dir: { type: 'string', description: '可选：日志目录' },
+          retentionDays: { type: 'number', description: '可选：0–3650 天' },
+          sweep: { type: 'boolean', description: '可选：立刻清理' },
+        }),
+        async execute(args) {
+          const patch = {}
+          if (typeof args.dir === 'string') patch.dir = args.dir.trim()
+          if (args.retentionDays !== undefined) patch.retentionDays = Number(args.retentionDays)
+          if (Object.keys(patch).length) { cfg = saveConfig(paths.config, patchConfig(cfg, { storage: patch })); runSweep('config') }
+          if (args.sweep === true) runSweep('manual')
+          return { ok: true, config: cfg.storage, ...storageStatus() }
+        },
+      })
+
+      addTool({
+        name: 'bili_bridge_claim',
+        description: '桥内协作占位：同一 key 只让一侧接手，默认 10 分钟过期。给 key 占位、release:true 释放、不给 key 列清单。只写桥本地缓存。',
+        parameters: schema({
+          key: { type: 'string', description: '可选：rpid / 私信 id / 原文等' },
+          side: { type: 'string', enum: ['whale', 'dafeiyu'], description: '可选：占位一侧' },
+          ttlMs: { type: 'number', description: '可选：毫秒' },
+          release: { type: 'boolean', description: '可选：释放自己的占位' },
+        }),
+        async execute(args) {
+          const s = storageOf()
+          if (args.release === true) return { ok: true, ...releaseClaim(s.dir, { key: args.key, side: args.side }) }
+          if (!args.key) return { ok: true, claims: listClaims(s.dir) }
+          return claimSlot(s.dir, { key: args.key, side: args.side, ttlMs: args.ttlMs })
+        },
+      })
+
+      runEffect(() => () => { for (const d of tools) { try { typeof d === 'function' && d() } catch {} } }, 'bili-bridge: tools')
+      bootMark('apply:done tools=' + tools.length)
+    } catch (e) {
+      bootMark('apply:throw :: ' + ((e && e.stack) || e))
+      throw e
+    }
   },
 }
